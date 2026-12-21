@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build 24.04 live boot-validation fixtures and run Batch A QEMU scenarios.
+# Build 24.04 live boot-validation fixtures and run Batch B QEMU scenarios.
 # The 26.04 installer image is not started.
 set -euo pipefail
 if [ "$(id -u)" -ne 0 ]; then

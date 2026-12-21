@@ -96,6 +96,42 @@ class ExportSafetyTests(unittest.TestCase):
             "GPT whole disk is exportable: export_refusal returned None",
         )
 
+    def test_dos_whole_disk_must_not_be_exportable(self):
+        volume = disk("dos", SIZE_513_MIB, kernel="vda", signature="dos", pttype="dos")
+        self.assertIsNotNone(export_refusal(volume))
+
+    def test_mbr_whole_disk_must_not_be_exportable(self):
+        volume = disk("mbr", SIZE_513_MIB, kernel="vda", signature="dos", pttype="msdos")
+        self.assertIsNotNone(export_refusal(volume))
+
+    def test_filesystem_disk_must_not_be_exportable(self):
+        volume = disk("ext4", SIZE_513_MIB, kernel="vda", signature="ext4", pttype="")
+        self.assertEqual(export_refusal(volume), "disque non vierge")
+
+    def test_unreadable_signature_must_not_be_exportable(self):
+        volume = disk("unknown", SIZE_513_MIB, kernel="vda", signature=None, pttype="")
+        self.assertEqual(export_refusal(volume), "signature inconnue")
+
+    def test_blank_annotated_disk_remains_exportable(self):
+        volume = disk("blank", SIZE_512_MIB, kernel="vdb", signature="", pttype="")
+        self.assertIsNone(export_refusal(volume))
+
+    def test_missing_partition_table_probe_must_not_be_exportable(self):
+        volume = disk("unknown-pt", SIZE_512_MIB, kernel="vdb", signature="", pttype=None)
+        self.assertEqual(export_refusal(volume), "table de partitions inconnue")
+
+    def test_mounted_holder_active_partition_and_boot_are_not_exportable(self):
+        self.assertEqual(export_refusal(disk("mounted", SIZE_512_MIB, mounts=["/mnt"])), "disque occupé")
+        self.assertEqual(export_refusal(disk("held", SIZE_512_MIB, holders=["dm-0"])), "disque occupé")
+        self.assertEqual(export_refusal(disk("active", SIZE_512_MIB, active=True)), "disque occupé")
+        self.assertEqual(export_refusal(disk("part", SIZE_512_MIB, kernel="vda1")), "partition refusée")
+        self.assertEqual(export_refusal(disk("boot", SIZE_512_MIB, boot=True)), "disque de boot refusé")
+
+    def test_free_form_device_path_is_not_exportable(self):
+        volume = disk("blank", SIZE_512_MIB, kernel="vdb")
+        volume["id"] = "/dev/vdb"
+        self.assertEqual(export_refusal(volume), "identifiant stable manquant")
+
 
 class RecordedExportTests(unittest.TestCase):
     def test_empty_initiator_list_creates_no_export(self):

@@ -2,3 +2,7 @@
 # Une ligne utile a trois champs : suite, sha256 du nouvel InRelease, motif.
 # Exemple :
 # noble-updates <sha256> archive-ubuntu-2026-12-01
+# 2026-12-21: documented in docs/apt-pin-decision-2026-12-21.md
+# Previous pins remain in live/apt-pins.sha256.
+noble-updates d71ab8f05fcdcf799ad9cc912e53a48c7aff0557624df08172f614b6bbfab26c archive-ubuntu-noble-updates-2026-12-20
+noble-security df87ee63b43c05b0f26fb0ed088a37e9b7e927ee667d4c3934e399ded20470f5 security-ubuntu-noble-security-2026-12-20
