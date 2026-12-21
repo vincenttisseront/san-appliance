@@ -3,5 +3,6 @@ image/work/
 *.raw
 dist/
 live/work/
+live/boot-validation/__pycache__/
 __pycache__/
 *.pyc

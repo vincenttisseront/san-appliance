@@ -1,5 +1,5 @@
 # Targets for the Ubuntu 24.04 live ISO. The 26.04 image stays in image/.
-.PHONY: doctor iso test-unit test-iscsi test-features test-boot test-perf test-webui test-capacity
+.PHONY: doctor iso test-unit test-iscsi test-features test-boot test-perf test-webui test-capacity test-boot-validation
 
 doctor:
 	live/doctor.sh
@@ -27,3 +27,6 @@ test-webui:
 
 test-capacity:
 	sudo live/capacity-vm-test.sh
+
+test-boot-validation:
+	sudo live/boot-validation.sh
