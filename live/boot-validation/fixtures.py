@@ -97,6 +97,36 @@ def umount_image(mountpoint):
     subprocess.run(["umount", str(mountpoint)], check=False, capture_output=True)
 
 
+def write_valid_sanconf(path, serial):
+    format_sanconf(path)
+    mountpoint = path.parent / (path.stem + ".mnt")
+    try:
+        mount_image(path, mountpoint)
+        chosen = {
+            "version": 2,
+            "conf": {
+                "id": "/dev/disk/by-id/virtio-" + serial,
+                "wwn": "",
+                "serial": serial,
+                "size": path.stat().st_size,
+                "block_size": 512,
+            },
+            "data": None,
+        }
+        (mountpoint / "chosen.json").write_text(
+            json.dumps(chosen, indent=2) + "\n", encoding="utf-8"
+        )
+    finally:
+        umount_image(mountpoint)
+        if mountpoint.exists():
+            mountpoint.rmdir()
+
+
+def write_unlabeled_ext4(path):
+    require_tool("mkfs.ext4")
+    run(["mkfs.ext4", "-F", "-q", str(path)])
+
+
 def write_invalid_sanconf(path, kind, serial):
     format_sanconf(path)
     mountpoint = path.parent / (path.stem + ".mnt")
@@ -214,6 +244,29 @@ def build(out_dir):
         "expected_bytes": SIZE_513_MIB,
         "guest_mount": "/mnt/san-fixture",
         "note": "The image carries an ext4 partition. A later guest scenario must mount it; this builder does not boot a VM.",
+    }))
+
+    valid_specs = (
+        ("sanconf-valid-a", "sancona"),
+        ("sanconf-valid-b", "sanconb"),
+    )
+    for name, serial in valid_specs:
+        path = out_dir / (name + ".raw")
+        write_blank(path, SIZE_512_MIB)
+        write_valid_sanconf(path, serial)
+        fixtures.append(record(name, path, {
+            "kind": "valid-sanconf",
+            "serial": serial,
+            "expected_bytes": SIZE_512_MIB,
+        }))
+
+    missing_path = out_dir / "sanconf-missing-label.raw"
+    write_blank(missing_path, SIZE_512_MIB)
+    write_unlabeled_ext4(missing_path)
+    fixtures.append(record("sanconf-missing-label", missing_path, {
+        "kind": "missing-label",
+        "serial": "nolabel",
+        "expected_bytes": SIZE_512_MIB,
     }))
 
     invalid_kinds = (

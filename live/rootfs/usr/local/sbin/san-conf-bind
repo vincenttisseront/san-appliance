@@ -2,13 +2,6 @@
 # Attend le support étiqueté, puis ne le monte que si l'identifiant colle.
 set -eu
 
-i=0
-while [ "$i" -lt 20 ]; do
-    if findfs LABEL=SANCONF >/dev/null 2>&1; then
-        break
-    fi
-    i=$((i + 1))
-    sleep 1
-done
-
+# La liste complète des labels est établie par san-tui medium-bind.
+# Un seul findfs ne décide pas quel support monter.
 exec /usr/local/sbin/san-tui medium-bind

@@ -12,6 +12,8 @@ ABSENT = {
     "aucun support de conf choisi",
     "montage en lecture impossible",
     "montage du support refusé",
+    "plusieurs supports étiquetés SANCONF",
+    "liste SANCONF illisible",
 }
 
 
@@ -42,6 +44,8 @@ def enter_diagnostic(paths, reason):
 
 def stamp_needs_diagnostic(reason):
     if not reason or reason in ABSENT:
+        return False
+    if str(reason).startswith("plusieurs supports étiquetés SANCONF"):
         return False
     return True
 

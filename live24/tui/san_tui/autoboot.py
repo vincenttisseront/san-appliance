@@ -38,6 +38,15 @@ def auto_boot(paths, volumes, interfaces, diagnostic=False, label_present=False,
     if not label_present:
         chosen, reason = pick_data_disk(volumes)
         if chosen is None:
+            details = []
+            for volume in volumes or []:
+                if volume.get("boot"):
+                    continue
+                refusal = format_refusal(volume)
+                if refusal:
+                    details.append("{}: {}".format(volume.get("id") or volume.get("path"), refusal))
+            if details:
+                reason = "{} ({})".format(reason, "; ".join(details))
             add_alert(paths, "info", reason)
             result["disk"] = reason
         else:

@@ -588,8 +588,12 @@ def _auto_boot(paths, probe):
 
     label = False
     if paths.root == Path("/"):
-        found = subprocess.run(["findfs", "LABEL=SANCONF"], capture_output=True, check=False)
-        label = found.returncode == 0
+        from san_tui.runtime import discover_sanconf
+        found = discover_sanconf(probe)
+        if found is None:
+            label = True
+        else:
+            label = len(found) > 0
     cpufreq = Path("/sys/devices/system/cpu/cpu0/cpufreq").is_dir()
     note = ""
     for candidate in (Path("/usr/share/san/io-uring.txt"), paths.root / "usr/share/san/io-uring.txt"):
