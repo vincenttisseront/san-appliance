@@ -160,6 +160,99 @@ class RecordedExportTests(unittest.TestCase):
         self.assertFalse((paths.conf / "exports.json").is_file())
         self.assertFalse((paths.conf / "secrets.json").is_file())
 
+    def test_missing_initiator_leaves_new_layout_pending(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        paths = SanPaths(tmp.name)
+        paths.conf.mkdir(parents=True)
+        paths.etc.mkdir(parents=True)
+        (paths.conf / "chosen.json").write_text(json.dumps({
+            "version": 2,
+            "conf": {"id": "/dev/disk/by-id/conf"},
+        }), encoding="utf-8")
+        (paths.etc / "network.json").write_text(json.dumps({
+            "admin": {"iface": "admin0", "address": "192.168.10.10/24"},
+            "storage": {"iface": "stor0", "address": "10.1.0.10/24"},
+            "storages": [{"iface": "stor0", "address": "10.1.0.10/24"}],
+        }), encoding="utf-8")
+        result = ensure_recorded(
+            paths,
+            [disk("data", SIZE_512_MIB, kernel="vdb")],
+            [],
+            [],
+            modules_nvme=False,
+        )
+        created = result.get("created") or {}
+        self.assertEqual(result["exports"], "aucun initiateur")
+        self.assertEqual(result.get("layout"), "aucun initiateur")
+        self.assertTrue(created.get("pending"))
+        self.assertFalse(created.get("raid"))
+        self.assertFalse(created.get("lvm"))
+        self.assertFalse((paths.conf / "raid.json").is_file())
+        self.assertFalse((paths.conf / "lvm.json").is_file())
+        self.assertFalse((paths.conf / "exports.json").is_file())
+
+    def test_recorded_layout_is_left_for_restore_without_initiator(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        paths = SanPaths(tmp.name)
+        paths.conf.mkdir(parents=True)
+        paths.etc.mkdir(parents=True)
+        (paths.conf / "chosen.json").write_text(json.dumps({
+            "version": 2,
+            "conf": {"id": "/dev/disk/by-id/conf"},
+        }), encoding="utf-8")
+        (paths.etc / "network.json").write_text(json.dumps({
+            "admin": {"iface": "admin0", "address": "192.168.10.10/24"},
+            "storage": {"iface": "stor0", "address": "10.1.0.10/24"},
+            "storages": [{"iface": "stor0", "address": "10.1.0.10/24"}],
+        }), encoding="utf-8")
+        raid = {"version": 1, "arrays": []}
+        lvm = {"version": 1, "groups": [{"name": "sanvg", "pvs": ["/dev/disk/by-id/data"], "lvs": ["sanlv"]}]}
+        (paths.conf / "raid.json").write_text(json.dumps(raid), encoding="utf-8")
+        (paths.conf / "lvm.json").write_text(json.dumps(lvm), encoding="utf-8")
+        result = ensure_recorded(
+            paths,
+            [disk("data", SIZE_512_MIB, kernel="vdb")],
+            [],
+            [],
+            modules_nvme=False,
+        )
+        created = result.get("created") or {}
+        self.assertFalse(created.get("pending"))
+        self.assertFalse(created.get("raid"))
+        self.assertFalse(created.get("lvm"))
+        self.assertEqual(json.loads((paths.conf / "lvm.json").read_text(encoding="utf-8")), lvm)
+        self.assertEqual(json.loads((paths.conf / "raid.json").read_text(encoding="utf-8")), raid)
+
+    def test_seen_initiator_records_new_layout(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        paths = SanPaths(tmp.name)
+        paths.conf.mkdir(parents=True)
+        paths.etc.mkdir(parents=True)
+        (paths.conf / "chosen.json").write_text(json.dumps({
+            "version": 2,
+            "conf": {"id": "/dev/disk/by-id/conf"},
+        }), encoding="utf-8")
+        (paths.etc / "network.json").write_text(json.dumps({
+            "admin": {"iface": "admin0", "address": "192.168.10.10/24"},
+            "storage": {"iface": "stor0", "address": "10.1.0.10/24"},
+            "storages": [{"iface": "stor0", "address": "10.1.0.10/24"}],
+        }), encoding="utf-8")
+        result = ensure_recorded(
+            paths,
+            [disk("data", SIZE_512_MIB, kernel="vdb")],
+            ["iqn.2026-11.local.client:host"],
+            [],
+            modules_nvme=False,
+        )
+        created = result.get("created") or {}
+        self.assertFalse(created.get("pending"))
+        self.assertTrue((paths.conf / "raid.json").is_file())
+        self.assertTrue((paths.conf / "lvm.json").is_file())
+        self.assertTrue((paths.conf / "exports.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -171,13 +171,17 @@ The Batch C ISO contains `sanconf.py` and `san-fixture-mount`. The image metadat
 | Invalid `exports.json` is accepted as a medium, then diagnostic, no export | QEMU | scenario I passed |
 | Missing `SANCONF` label is absent, not diagnostic | QEMU | scenario J passed |
 | Mounted disk unchanged across an ISO boot | QEMU | scenario K passed |
-| Missing iSCSI initiator creates no export | QEMU | scenario L created no export; data disk was formatted as LVM, so L failed |
+| Missing iSCSI initiator creates no export | QEMU | scenario L passed on the layout-fix ISO: data-disk hash unchanged, no export |
+| Missing initiator leaves a new layout pending | unit | passed |
+| Recorded layout is left for restore without an initiator | unit | passed |
+| Seen initiator still records a new layout | unit | passed |
+| Configured export restored without a client, then initiator reconnect | QEMU | scenario M passed |
 | Optional service failure leaves iSCSI restored | unknown | not in Batch C |
 | WebUI loopback, roles, lockout, HTTPS | unit | Node unit tests were not re-run in Batch C; guest validation `blocked` |
 | WebUI one-time serial password | code | guest WebUI login `blocked` |
 | TUI curses screens | unknown | not driven |
 | Hardware boot | unknown | not-run |
-| Initiator-present export | unknown | kept as a separate later scenario; `not-run` |
+| Initiator-present export | unknown | kept as a separate later scenario; `not-run`. Scenario M does not validate it |
 
 ## Batch B QEMU scenarios
 
@@ -248,6 +252,64 @@ Scenario K booted the fixture-mount GRUB entry. Serial output included `san-fixt
 
 Scenario L accepted `sanconf-valid-a` and recorded `export en attente : aucun initiateur vu`. LIO was `none` and `target_core_mod` was absent. The accepted medium hash changed because it was mounted read-write. The blank data disk hash changed from `9acca8e8c22201155389f65abbf6bc9723edc7384ead80503839f49dcc56d767` to `d1bb4214435a85b8fa3d84b0dbaf32997b11c6ccb7155717b7555165cb32e775` and became an LVM2 member of `sanvg`. That data-disk mutation is why L failed. Batch C did not change automatic LVM layout.
 
+## Layout decision and first LVM write
+
+The failed L boot on ISO `f09bd917b3ab08e8568ec9f8a3a3183b08f1a91cbe9e71a7068f6562bd425d0b` showed two different units.
+
+`san-auto-boot` only plans layout counts. It does not pass `create_layout`, so it does not write LVM.
+
+`san-auto-layout` calls `ensure_recorded`. That function decides a new layout and writes `raid.json` and `lvm.json`. `_auto_layout` then runs `layout_commands`: `pvcreate`, `vgcreate`, and `lvcreate`. That is the first LVM write, and it is automatic creation of a new layout.
+
+`san-raid` only assembles arrays already recorded in `raid.json`. On L it assembled nothing.
+
+`san-lvm` only activates groups already recorded in `lvm.json`. On the failed L boot it activated `sanvg` after `san-auto-layout` had already created it.
+
+`san-restore-boot` restores iSCSI from an existing `exports.json`. On L it skipped because `exports.json` was absent. Restoration of an existing layout is a different path from automatic creation.
+
+The layout-fix keeps a new layout pending when the medium is accepted, both layout files are absent, and no initiator has been seen. It does not write `raid.json` or `lvm.json`, so `san-raid` and `san-lvm` have nothing to assemble or activate. An already recorded layout is left in place for restore. `san-restore-boot` has no new global guard.
+
+## Layout-fix ISO
+
+| Field | Value |
+| --- | --- |
+| Path | `dist/san-appliance-live-24.04-amd64.iso` |
+| SHA-256 | `9b8762a050dafcc62a887cb46a9ece5c057a2e950a513a5eceb1457f29244e5e` |
+| Kernel | `6.8.0-155-generic` |
+| Built at | 2026-12-21T15:58:52Z |
+| Bit-reproducible | false |
+| Host QEMU | QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20) |
+| Acceleration | TCG; `/dev/kvm` was absent |
+
+The image metadata records `git_commit` `921ec9242be96972c77bfb4261f6905ce42bde58` and `git_dirty: true` because the ISO was built from the uncommitted layout-fix tree on top of Batch C. `live/apt-pins.sha256` was not rewritten. The later `noble-updates` and `noble-security` hashes are recorded in `docs/apt-pin-decision-2026-12-21-batch-c-lvm.md`.
+
+## Layout-fix QEMU scenarios
+
+ISO SHA-256 for every scenario below: `9b8762a050dafcc62a887cb46a9ece5c057a2e950a513a5eceb1457f29244e5e`.
+
+The L assertion was not weakened. The data disk must keep the same SHA-256, receive no `SANCONF`, no `LVM2_member`, and no `linux_raid_member`, show no PV/VG/LV and no RAID in the guest, create no LUN, and print `layout en attente : aucun initiateur vu`. The accepted `SANCONF` hash is measured separately because that medium is mounted read-write.
+
+| Scenario | Result | Data or fixture hash | SANCONF hash |
+| --- | --- | --- | --- |
+| A | passed | `6a28ee8f7006a08e2dcf3b74eb16c45203e3abed63c8a985dc44bd3d3fec9d85` unchanged | absent |
+| B | passed | blank disk became SANCONF | `9acca8e8c22201155389f65abbf6bc9723edc7384ead80503839f49dcc56d767` → `e19e9a638a3319f247bb8d3f9a39d41be9e66b1835f03a2c66c0abc5e05ce686` |
+| C | passed | `9acca8e8c22201155389f65abbf6bc9723edc7384ead80503839f49dcc56d767` unchanged | absent |
+| D | passed | `ab3478fc8c6eb79c541c08cdfa8eb0aaadfc8d6d4386c99673685af7d60c28bf` unchanged | absent |
+| E | passed | both SANCONF disks unchanged | `3cd20a3b9db45e0cc2802d7c78a369ad90d450a62d9d32ef162a59246a8279c0` and `5c50cec60394578181f55db19fe1c2631dbf43ec8517766b86eb9bc244f4b164` |
+| F | passed | unchanged | `4cbfb91ab154abe4e49ce13da29277de9160ccfcf7a249745cf4dbac1c80197d` |
+| G | passed | unchanged | `ef087a92844fbccf4c3ed1531276c65fc4293f3874b6987347411e7f3eed3d14` |
+| H | passed | unchanged | `22e16e8c840db99de090976adf6cfc4d98d613ae7d016ae33c9a4b339a74901c` |
+| I | passed | medium accepted, then diagnostic | `35f73e1026c61e22ee4cb0319ea4a8ca31364e209069c7cd4f8c20230da4240b` → `ed73b240f24a242cfc8bfbd9c04013aae0c00baeecbd0baa44760bb827267d02` |
+| J | passed | unchanged | absent |
+| K | passed | `ce053e88ff91b9c9ace5a49cd41707ac31d2e797f407d6118ba4837b764ea832` unchanged | absent |
+| L | passed | data `9acca8e8c22201155389f65abbf6bc9723edc7384ead80503839f49dcc56d767` unchanged | `3cd20a3b9db45e0cc2802d7c78a369ad90d450a62d9d32ef162a59246a8279c0` → `af5c3c3b443d8527aecc61a990d593299d6301d78f1338fc74fa8107f2ef4922` |
+| M | passed | restore-data `35a37563c4492bbf5a84ae6614be3ea44f9d129c63058f88c72df64039700401` unchanged | `9ae45418529f1566d134ef48e1f94f07a2281567716253847d7eaa4a0f78bf3a` → `b76748f5be984b3c663f515a9494bad5e881edae71b8903e794428e962ef7a64` |
+
+Scenario L guest state: `vdb` stayed a blank disk, `pvs` printed nothing, `/proc/mdstat` had no active array, LIO was `none`, and `san-lvm` activated no group. Serial output included `layout en attente : aucun initiateur vu`.
+
+Scenario M restored `iqn.2026-11.local.san:disk0` with no client connected at boot. `san-lvm` activated the recorded `sanvg`. A second live guest then logged in as the authorized initiator and read `OPENSAN-WITNESS-RESTORE-2026`. `san-chap-rotate` had already replaced the boot-time CHAP secret because no session was present; the runner used the current guest secret and did not store it in evidence. This restore-and-reconnect boot does not validate first automatic export with an initiator present.
+
+`PYTHONPATH=live24/tui python3 -m unittest live24.tui.tests.test_sanconf live24.tui.tests.test_boot_validation -v` passed 31 tests after the layout-fix tests were added.
+
 QEMU command for scenario E:
 
 ```text
@@ -268,7 +330,7 @@ The manual export path remains `safety.refusal_reason` / `plan_export` / `assert
 
 `PYTHONPATH=live24/tui python3 -m unittest live24.tui.tests.test_boot_validation -v` passed 21 tests.
 
-Batch C also ran `PYTHONPATH=live24/tui python3 -m unittest live24.tui.tests.test_sanconf live24.tui.tests.test_boot_validation -v`: 28 tests passed.
+Batch C also ran `PYTHONPATH=live24/tui python3 -m unittest live24.tui.tests.test_sanconf live24.tui.tests.test_boot_validation -v`: 28 tests passed. The layout-fix re-run of the same command passed 31 tests.
 
 `PYTHONPATH=live24/tui python3 -m unittest discover -s live24/tui/tests -v` ran 176 tests in Batch C. 10 failures or errors remain, all because `fio` is absent on this host:
 
@@ -305,7 +367,7 @@ WebUI roles, lockout, HTTPS, and session behavior stay outside this batch. Batch
 
 ## Remaining blocked or failed cases
 
-- Scenario L failed because the blank data disk was formatted as LVM while no initiator was present. Export creation itself did not occur.
+- First automatic export with an initiator present remains `not-run`. Scenario M restored an already configured export and does not validate that first automatic export.
 - WebUI guest validation remains `blocked`.
 - The 26.04 installer track remains `not-run`.
 - Hardware tests remain `not-run`.

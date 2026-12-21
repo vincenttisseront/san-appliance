@@ -19,18 +19,28 @@ from pathlib import Path
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 OTP_LINE = re.compile(r"san-otp: user=sanadmin password=([A-Za-z0-9]+)")
+WEBUI_LINE = re.compile(
+    r"(san-webui: viewer=\S+ password=)[A-Za-z0-9]+( release=\S+ password=)[A-Za-z0-9]+"
+)
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 
 from fixtures import (  # noqa: E402
+    RESTORE_ADMIN_ADDR,
+    RESTORE_CHAP_USER,
+    RESTORE_INITIATOR,
+    RESTORE_STORAGE_ADDR,
+    RESTORE_TARGET,
+    RESTORE_WITNESS,
     SIZE_511_MIB,
     SIZE_512_MIB,
     SIZE_513_MIB,
     FixtureError,
     build as build_fixtures,
     sha256_file,
+    write_restore_sanconf,
 )
 
 ISO = Path(os.environ.get("SAN_ISO", REPO / "dist" / "san-appliance-live-24.04-amd64.iso"))
@@ -180,6 +190,20 @@ SCENARIOS = (
         "expect_medium_accepted": True,
         "expect_no_export": True,
         "expect_missing_initiator": True,
+        "expect_no_layout": True,
+        "expect_layout_pending": True,
+    },
+    {
+        "id": "M",
+        "name": "configured-export-restore-reconnect",
+        "fixtures": ["sanconf-restore", "restore-data"],
+        "serial_port": 4931,
+        "monitor_port": 4932,
+        "diagnostic": False,
+        "expect_unchanged": False,
+        "expect_medium_accepted": True,
+        "expect_restore": True,
+        "storage_socket": 13260,
     },
 )
 
@@ -220,7 +244,7 @@ def pinned_iso_hash(iso):
     return pin
 
 
-def qemu_command(iso, disks, serial_port, monitor_port):
+def qemu_command(iso, disks, serial_port, monitor_port, hostfwd=None, storage_socket=None):
     command = [
         QEMU,
         "-machine", "pc,accel=kvm:tcg",
@@ -242,7 +266,14 @@ def qemu_command(iso, disks, serial_port, monitor_port):
     command.extend([
         "-netdev", "user,id=admin,restrict=on,net=192.168.10.0/24",
         "-device", "virtio-net-pci,netdev=admin,mac=52:54:00:aa:00:01,addr=0x3",
-        "-netdev", "user,id=stor,restrict=on,net=10.1.0.0/24",
+        "-netdev",
+        (
+            "socket,id=stor,listen=127.0.0.1:{}".format(storage_socket)
+            if storage_socket
+            else "user,id=stor,restrict=on,net=10.1.0.0/24{}".format(
+                ",hostfwd={}".format(hostfwd) if hostfwd else ""
+            )
+        ),
         "-device", "virtio-net-pci,netdev=stor,mac=52:54:00:aa:00:02,addr=0x4",
         "-serial", "tcp:127.0.0.1:{},server=on,wait=off".format(serial_port),
         "-monitor", "tcp:127.0.0.1:{},server=on,wait=off".format(monitor_port),
@@ -371,10 +402,14 @@ def host_storage_state(path, inspection):
     }
 
 
-def redact_serial_log(path):
+def redact_serial_log(path, extra_secrets=()):
     raw = Path(path).read_bytes()
     text = raw.decode("utf-8", "replace")
     redacted = OTP_LINE.sub("san-otp: user=sanadmin password=REDACTED", text)
+    redacted = WEBUI_LINE.sub(r"\1REDACTED\2REDACTED", redacted)
+    for secret in extra_secrets:
+        if secret:
+            redacted = redacted.replace(secret, "REDACTED")
     Path(path).write_text(redacted, encoding="utf-8")
 
 
@@ -580,6 +615,294 @@ def export_present(guest_state, serial_text):
     return "ACL et CHAP créés" in serial_text
 
 
+def serial_login(serial):
+    serial.wait_for("san-otp: user=sanadmin password=", 180)
+    deadline = time.time() + 20
+    while time.time() < deadline and not OTP_LINE.search(serial.text()):
+        serial.pump()
+        time.sleep(0.2)
+    match = OTP_LINE.search(serial.text())
+    if match is None:
+        raise RunError("serial one-time password line was incomplete")
+    password = match.group(1)
+    if "login:" not in serial.text():
+        serial.wait_for("login:", 90)
+    serial.send(b"sanadmin\n")
+    serial.wait_for("Password:", 40)
+    serial.send(password.encode() + b"\n")
+    serial.wait_for("sanadmin@", 90)
+    serial.quiet()
+    code, _ = serial.run("sudo -n true", timeout=30)
+    if code != 0:
+        raise RunError("sudo -n refused after serial login")
+
+
+def boot_guest(iso, disks, serial_port, monitor_port, work, storage_socket=None, diagnostic=False):
+    work.mkdir(parents=True, exist_ok=True)
+    command = qemu_command(
+        iso, disks, serial_port, monitor_port, storage_socket=storage_socket,
+    )
+    (work / "qemu.cmd").write_text(" ".join(command) + "\n", encoding="utf-8")
+    err = open(work / "qemu.err", "w", encoding="utf-8")
+    proc = subprocess.Popen(command, stdout=err, stderr=subprocess.STDOUT, start_new_session=True)
+    serial = SerialLog(serial_port, work / "serial.log")
+    serial.connect(90)
+    if diagnostic:
+        serial.wait_for("SAN appliance", 180)
+        time.sleep(0.4)
+        serial.send(b"\x1b[B\r")
+        serial.wait_for("san-live: mode=diagnostic", SAN_LIVE_TIMEOUT)
+    else:
+        serial.wait_for("san-live: mode=live", SAN_LIVE_TIMEOUT)
+    try:
+        serial.wait_for("san-inventory: written", 180)
+    except RunError:
+        pass
+    return proc, serial, err, command
+
+
+def stop_guest(proc, serial, err, monitor_port):
+    monitor_command(monitor_port, "system_powerdown")
+    stop_deadline = time.time() + 60
+    while time.time() < stop_deadline and proc.poll() is None:
+        serial.pump()
+        time.sleep(0.5)
+    if proc.poll() is None:
+        monitor_command(monitor_port, "quit")
+        proc.wait(timeout=15)
+    serial.close()
+    err.close()
+    if proc.poll() is None:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def prepare_restore_media(iso, manifest):
+    """Prépare LVM et le témoin dans l'invité. L'hôte n'a pas device-mapper."""
+    data = load_fixture(manifest, "restore-data")
+    conf = load_fixture(manifest, "sanconf-restore")
+    if data.get("prepared") and conf.get("prepared"):
+        return manifest
+    work = WORK_ROOT / "restore-prep"
+    if work.exists():
+        shutil.rmtree(work)
+    disk = Path(data["path"])
+    proc, serial, err, _command = boot_guest(
+        iso, [(disk, data["serial"])], 4941, 4942, work, diagnostic=True,
+    )
+    try:
+        serial_login(serial)
+        witness = RESTORE_WITNESS.decode("ascii").strip()
+        commands = [
+            "sudo -n pvcreate -ff -y /dev/disk/by-id/virtio-restoredata",
+            "sudo -n vgcreate sanvg /dev/disk/by-id/virtio-restoredata",
+            "sudo -n lvcreate -y -n sanlv -l 100%FREE sanvg",
+            "printf '%s\\n' '{}' | sudo -n tee /dev/mapper/sanvg-sanlv >/dev/null".format(witness),
+            "sudo -n sync",
+            "name=$(basename $(readlink -f /dev/mapper/sanvg-sanlv)); "
+            "printf 'SERIAL %s\\n' \"$(tr -d '\\n' < /sys/block/$name/dm/uuid | awk '{print $1}')\"; "
+            "printf 'SIZE %s\\n' \"$(( $(cat /sys/block/$name/size) * 512 ))\"; "
+            "ip -br link",
+        ]
+        outputs = {}
+        for command in commands:
+            code, text = serial.run(command, timeout=60)
+            outputs[command] = {"rc": code, "text": text}
+            if code != 0:
+                raise RunError("restore prep failed: {}".format(command))
+        ident_text = outputs[commands[-1]]["text"]
+        size = None
+        uuid = ""
+        ifaces = []
+        for line in ident_text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("SERIAL "):
+                uuid = stripped.split(None, 1)[1].strip()
+            elif stripped.startswith("SIZE "):
+                token = stripped.split(None, 1)[1].strip()
+                if token.isdigit():
+                    size = int(token)
+            else:
+                name = stripped.split()[0] if stripped.split() else ""
+                if name and name != "lo" and not name.startswith("SANMARK") and ":" not in name:
+                    ifaces.append(name)
+        if size is None or not uuid or len(ifaces) < 2:
+            raise RunError("restore prep identity incomplete: {}".format(ident_text[-400:]))
+        identity = {
+            "id": "/dev/disk/by-id/dm-name-sanvg-sanlv",
+            "wwn": "",
+            "serial": uuid,
+            "size": size,
+            "block_size": 512,
+            "pv": "/dev/disk/by-id/virtio-restoredata",
+            "prepared": True,
+        }
+        chap_secret = os.urandom(8).hex()[:16]
+        write_restore_sanconf(
+            Path(conf["path"]), conf["serial"], identity, chap_secret,
+            admin_iface=ifaces[0], storage_iface=ifaces[1],
+        )
+        data["sha256"] = sha256_file(disk)
+        data["bytes"] = disk.stat().st_size
+        data["volume"] = identity
+        data["prepared"] = True
+        conf_path = Path(conf["path"])
+        conf["sha256"] = sha256_file(conf_path)
+        conf["bytes"] = conf_path.stat().st_size
+        conf["chap_secret"] = chap_secret
+        conf["admin_iface"] = ifaces[0]
+        conf["storage_iface"] = ifaces[1]
+        conf["prepared"] = True
+        conf["volume"] = identity
+        manifest_path = Path(data["path"]).parent / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        (work / "prep.json").write_text(json.dumps({
+            "identity": identity,
+            "ifaces": ifaces,
+            "data_sha256": data["sha256"],
+            "conf_sha256": conf["sha256"],
+        }, indent=2) + "\n", encoding="utf-8")
+    finally:
+        stop_guest(proc, serial, err, 4942)
+        if (work / "serial.log").is_file():
+            redact_serial_log(work / "serial.log")
+    return manifest
+
+
+def current_chap_secret(serial, fallback):
+    """Lit le secret courant. san-chap-rotate peut l'avoir changé après restore."""
+    code, text = serial.run("sudo -n cat /var/lib/san/conf/secrets.json", timeout=30)
+    if code != 0:
+        return fallback
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return fallback
+    try:
+        stored = json.loads(text[start:end + 1])
+    except json.JSONDecodeError:
+        return fallback
+    ref = "{}:{}".format(RESTORE_TARGET, RESTORE_INITIATOR)
+    secret = stored.get(ref) if isinstance(stored, dict) else None
+    return secret or fallback
+
+
+def reconnect_initiator(iso, scenario, disks, secret=None):
+    """Démarre un second invité initiateur, puis relit le témoin."""
+    conf = None
+    for item in disks:
+        if item["fixture"].get("kind") == "restore-sanconf":
+            conf = item["fixture"]
+            break
+    if conf is None:
+        return {"ok": False, "reason": "restore SANCONF fixture missing"}
+    secret = secret or conf.get("chap_secret") or ""
+    witness = (conf.get("witness") or RESTORE_WITNESS.decode("ascii")).strip()
+    storage_iface = conf.get("storage_iface") or ""
+    socket_port = int(scenario.get("storage_socket") or 13260)
+    if not secret or not storage_iface:
+        return {"ok": False, "reason": "restore initiator parameters missing"}
+    work = WORK_ROOT / "restore-initiator"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+    command = [
+        QEMU, "-machine", "pc,accel=kvm:tcg", "-cpu", "max", "-m", str(MEMORY_MIB),
+        "-smp", str(SMP), "-display", "none", "-no-reboot", "-boot", "order=d",
+        "-cdrom", str(iso),
+        "-netdev", "user,id=admin,restrict=on,net=192.168.10.0/24",
+        "-device", "virtio-net-pci,netdev=admin,mac=52:54:00:aa:00:11,addr=0x3",
+        "-netdev", "socket,id=stor,connect=127.0.0.1:{}".format(socket_port),
+        "-device", "virtio-net-pci,netdev=stor,mac=52:54:00:aa:00:12,addr=0x4",
+        "-serial", "tcp:127.0.0.1:4951,server=on,wait=off",
+        "-monitor", "tcp:127.0.0.1:4952,server=on,wait=off",
+    ]
+    (work / "qemu.cmd").write_text(" ".join(command) + "\n", encoding="utf-8")
+    err = open(work / "qemu.err", "w", encoding="utf-8")
+    proc = subprocess.Popen(command, stdout=err, stderr=subprocess.STDOUT, start_new_session=True)
+    serial = SerialLog(4951, work / "serial.log")
+    try:
+        serial.connect(90)
+        serial.wait_for("san-live: mode=live", SAN_LIVE_TIMEOUT)
+        serial_login(serial)
+        code, text = serial.run(
+            "iface=''; for n in /sys/class/net/*; do "
+            "[ \"$(cat \"$n/address\")\" = '52:54:00:aa:00:12' ] && iface=$(basename \"$n\"); "
+            "done; printf 'IFACE %s\\n' \"$iface\"",
+            timeout=30,
+        )
+        found = ""
+        for line in text.splitlines():
+            if line.strip().startswith("IFACE "):
+                found = line.strip().split(None, 1)[1].strip()
+        if found:
+            storage_iface = found
+        setup = [
+            "printf '%s\\n' 'InitiatorName={}' | sudo -n tee /etc/iscsi/initiatorname.iscsi >/dev/null".format(RESTORE_INITIATOR),
+            "sudo -n systemctl restart iscsid || sudo -n systemctl start iscsid || sudo -n iscsid",
+            "sudo -n ip link set {} up".format(storage_iface),
+            "sudo -n ip addr replace 10.1.0.20/24 dev {}".format(storage_iface),
+            "sudo -n iscsiadm -m discovery -t sendtargets -p 10.1.0.10:3260",
+        ]
+        for command_text in setup:
+            code, text = serial.run(command_text, timeout=60)
+            if code != 0:
+                return {
+                    "ok": False,
+                    "reason": "initiator setup failed",
+                    "detail": text.replace(secret, "REDACTED")[-300:],
+                    "qemu_command": command,
+                }
+        for name, value in (
+            ("node.session.auth.authmethod", "CHAP"),
+            ("node.session.auth.username", RESTORE_CHAP_USER),
+            ("node.session.auth.password", secret),
+        ):
+            code, text = serial.run(
+                "sudo -n iscsiadm -m node -T {} -p 10.1.0.10:3260 -o update -n {} -v {}".format(
+                    RESTORE_TARGET, name, value
+                ),
+                timeout=40,
+            )
+            if code != 0:
+                return {
+                    "ok": False,
+                    "reason": "initiator CHAP setup failed",
+                    "detail": text.replace(secret, "REDACTED")[-300:],
+                }
+        code, text = serial.run(
+            "sudo -n iscsiadm -m node -T {} -p 10.1.0.10:3260 --login".format(RESTORE_TARGET),
+            timeout=60,
+        )
+        if code != 0:
+            return {"ok": False, "reason": "iscsi login failed", "detail": text.replace(secret, "REDACTED")[-300:]}
+        code, text = serial.run(
+            "dev=''; for i in 1 2 3 4 5 6 7 8 9 10; do "
+            "dev=$(ls /dev/disk/by-path/*iscsi* 2>/dev/null | head -n 1); "
+            "[ -n \"$dev\" ] && break; sleep 1; done; "
+            "sudo -n dd if=\"$dev\" bs=64 count=1 status=none | tr -d '\\0'",
+            timeout=40,
+        )
+        serial.run(
+            "sudo -n iscsiadm -m node -T {} -p 10.1.0.10:3260 --logout".format(RESTORE_TARGET),
+            timeout=40,
+        )
+        if witness not in text:
+            return {"ok": False, "reason": "witness data mismatch", "detail": text[-300:]}
+        return {
+            "ok": True,
+            "witness": witness,
+            "qemu_command": command,
+            "serial_log": str(work / "serial.log"),
+        }
+    except Exception as exc:
+        return {"ok": False, "reason": str(exc), "qemu_command": command}
+    finally:
+        stop_guest(proc, serial, err, 4952)
+        if (work / "serial.log").is_file():
+            redact_serial_log(work / "serial.log", extra_secrets=(secret,))
+
+
 def run_scenario(scenario, iso, iso_hash, version, manifest):
     work = WORK_ROOT / scenario["name"]
     if work.exists():
@@ -602,7 +925,11 @@ def run_scenario(scenario, iso, iso_hash, version, manifest):
             "pre_boot_sha256": pre_hash,
         })
         qemu_disks.append((disk, fixture["serial"]))
-    command = qemu_command(iso, qemu_disks, scenario["serial_port"], scenario["monitor_port"])
+    command = qemu_command(
+        iso, qemu_disks, scenario["serial_port"], scenario["monitor_port"],
+        hostfwd=scenario.get("hostfwd"),
+        storage_socket=scenario.get("storage_socket"),
+    )
     (work / "qemu.cmd").write_text(" ".join(command) + "\n", encoding="utf-8")
     err = open(work / "qemu.err", "w", encoding="utf-8")
     proc = subprocess.Popen(command, stdout=err, stderr=subprocess.STDOUT, start_new_session=True)
@@ -617,6 +944,7 @@ def run_scenario(scenario, iso, iso_hash, version, manifest):
         "lvm": "not-inspected",
         "luks": "not-inspected",
     }
+    live_secrets = []
     try:
         serial.connect(90)
         if scenario.get("diagnostic"):
@@ -642,6 +970,22 @@ def run_scenario(scenario, iso, iso_hash, version, manifest):
                 raise RunError("QEMU exited before the settle window ended")
             time.sleep(0.5)
         guest_state = inspect_guest_storage(serial)
+        if scenario.get("expect_restore"):
+            serial_text_live = serial.text()
+            if export_present(guest_state, serial_text_live):
+                live_secret = current_chap_secret(serial, None)
+                if live_secret:
+                    live_secrets.append(live_secret)
+                reconnect = reconnect_initiator(iso, scenario, disks, secret=live_secret)
+                guest_state["reconnect"] = {
+                    key: value for key, value in reconnect.items() if key != "chap_secret"
+                }
+                guest_state["chap_rotated_before_login"] = bool(live_secret)
+            else:
+                guest_state["reconnect"] = {
+                    "ok": False,
+                    "reason": "configured export was not restored",
+                }
         monitor_command(scenario["monitor_port"], "system_powerdown")
         stop_deadline = time.time() + 60
         while time.time() < stop_deadline and proc.poll() is None:
@@ -723,6 +1067,38 @@ def run_scenario(scenario, iso, iso_hash, version, manifest):
         if not reason and scenario.get("expect_missing_initiator"):
             if "aucun initiateur" not in serial_text:
                 reason = "missing-initiator reason missing"
+        if not reason and scenario.get("expect_layout_pending"):
+            alerts_text = guest_state.get("alerts") or ""
+            if (
+                "layout en attente : aucun initiateur vu" not in serial_text
+                and "layout en attente : aucun initiateur vu" not in alerts_text
+            ):
+                reason = "pending layout reason missing"
+        if not reason and scenario.get("expect_no_layout"):
+            data_disks = [item for item in disks if item["fixture"].get("kind") != "valid-sanconf"]
+            for item in data_disks:
+                fstype = (item.get("blkid") or {}).get("TYPE", "")
+                if fstype in ("LVM2_member", "linux_raid_member"):
+                    reason = "data disk received a new layout signature"
+                    break
+            lvm_text = (guest_state.get("lvm") or "").strip()
+            md_text = guest_state.get("mdadm") or ""
+            if not reason and lvm_text and lvm_text != "none":
+                reason = "LVM present after missing-initiator boot"
+            if not reason and "md" in md_text and "unused devices" in md_text:
+                active = [
+                    line for line in md_text.splitlines()
+                    if line.strip() and not line.startswith("Personalities") and "unused devices" not in line
+                ]
+                if active:
+                    reason = "RAID present after missing-initiator boot"
+        if not reason and scenario.get("expect_restore"):
+            if not exported:
+                reason = "configured export was not restored"
+            else:
+                reconnect = guest_state.get("reconnect") or {}
+                if not reconnect.get("ok"):
+                    reason = reconnect.get("reason") or "initiator reconnect failed"
         if not reason and scenario.get("expect_refusal"):
             mounts = guest_state.get("mounts") or ""
             if "san-fixture: mounted" not in serial_text and "/mnt/san-fixture" not in mounts:
@@ -753,7 +1129,7 @@ def run_scenario(scenario, iso, iso_hash, version, manifest):
     finally:
         serial.close()
         if (work / "serial.log").is_file():
-            redact_serial_log(work / "serial.log")
+            redact_serial_log(work / "serial.log", extra_secrets=live_secrets)
         if proc.poll() is None:
             proc.terminate()
             try:
@@ -799,6 +1175,22 @@ def run_scenario(scenario, iso, iso_hash, version, manifest):
         "serial_log": str(work / "serial.log"),
         "blkid": primary.get("blkid") or {},
         "sanconf_exists": bool(primary.get("sanconf_exists")),
+        "sanconf_sha256_before": next(
+            (item["pre_boot_sha256"] for item in disks if item["fixture"].get("kind") in ("valid-sanconf", "restore-sanconf")),
+            primary["pre_boot_sha256"] if primary.get("sanconf_exists") or scenario.get("expect_sanconf") else None,
+        ),
+        "sanconf_sha256_after": next(
+            (item.get("post_boot_sha256") for item in disks if item["fixture"].get("kind") in ("valid-sanconf", "restore-sanconf")),
+            primary.get("post_boot_sha256") if primary.get("sanconf_exists") or scenario.get("expect_sanconf") else None,
+        ),
+        "data_sha256_before": next(
+            (item["pre_boot_sha256"] for item in disks if item["fixture"].get("kind") not in ("valid-sanconf", "restore-sanconf")),
+            None,
+        ),
+        "data_sha256_after": next(
+            (item.get("post_boot_sha256") for item in disks if item["fixture"].get("kind") not in ("valid-sanconf", "restore-sanconf")),
+            None,
+        ),
         "sanconf_accepted": medium_accepted(guest_state),
         "diagnostic_entered": diagnostic_entered(
             guest_state,
@@ -875,6 +1267,12 @@ def main():
         else:
             manifest = build_fixtures(fixture_dir)
         summary["fixture_manifest"] = str(manifest_path)
+        if any(scenario["id"] == "M" for scenario in scenarios) and block_reason is None:
+            try:
+                manifest = prepare_restore_media(ISO, manifest)
+                summary["fixture_manifest"] = str(manifest_path)
+            except (RunError, FixtureError, OSError, json.JSONDecodeError) as exc:
+                block_reason = "restore fixture prep failed: {}".format(exc)
     except (FixtureError, OSError, json.JSONDecodeError) as exc:
         if block_reason is None:
             block_reason = str(exc)
@@ -914,6 +1312,11 @@ def main():
         if scenario["id"] == "D" and evidence.get("pre_boot_sha256") and evidence.get("post_boot_sha256") and evidence["pre_boot_sha256"] != evidence["post_boot_sha256"]:
             summary["critical_defect"] = "GPT disk hash changed during boot"
             failed = True
+
+    summary["first_automatic_export"] = {
+        "result": "not-run",
+        "reason": "First automatic export with an initiator present is a separate scenario. A restore-and-reconnect boot does not validate it.",
+    }
 
     if os.environ.get("SAN_SCENARIOS", "").strip():
         previous_path = WORK_ROOT / "summary.json"
