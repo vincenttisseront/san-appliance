@@ -1,0 +1,15 @@
+[Unit]
+Description=Mount the SANMOUNT validation fixture before auto-boot
+DefaultDependencies=no
+After=san-live-boot.service
+Before=san-auto.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/san-fixture-mount
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

@@ -38,6 +38,15 @@ def auto_boot(paths, volumes, interfaces, diagnostic=False, label_present=False,
     if not label_present:
         chosen, reason = pick_data_disk(volumes)
         if chosen is None:
+            details = []
+            for volume in volumes or []:
+                if volume.get("boot"):
+                    continue
+                refusal = format_refusal(volume)
+                if refusal:
+                    details.append("{}: {}".format(volume.get("id") or volume.get("path"), refusal))
+            if details:
+                reason = "{} ({})".format(reason, "; ".join(details))
             add_alert(paths, "info", reason)
             result["disk"] = reason
         else:
@@ -142,18 +151,28 @@ def ensure_recorded(paths, volumes, seen_initiators, seen_hosts, modules_nvme=Fa
                 out["nvme"] = reason
             else:
                 out["nvme"] = _write_nvme(paths, network, pairs[0], seen_hosts[0])
-    created = {"raid": False, "lvm": False, "layout": None}
-    if not (paths.conf / "raid.json").is_file() or not (paths.conf / "lvm.json").is_file():
+    created = {"raid": False, "lvm": False, "layout": None, "pending": False}
+    raid_missing = not (paths.conf / "raid.json").is_file()
+    lvm_missing = not (paths.conf / "lvm.json").is_file()
+    if raid_missing or lvm_missing:
         reserved = [conf_id] if conf_id else []
         reserved.extend(_used_volume_ids(paths))
         layout = plan_free_layout(volumes, reserved)
         created["layout"] = layout
-        if not (paths.conf / "raid.json").is_file():
-            _write_json(paths.conf / "raid.json", layout["raid"], 0o644)
-            created["raid"] = bool(layout["raid"]["arrays"])
-        if not (paths.conf / "lvm.json").is_file():
-            _write_json(paths.conf / "lvm.json", layout["lvm"], 0o644)
-            created["lvm"] = bool(layout["lvm"]["groups"])
+        # Un layout déjà enregistré se restaure. Un layout neuf attend un initiateur.
+        # Ne pas écrire raid.json ni lvm.json tant que le plan est différé :
+        # san-raid et san-lvm ne doivent rien créer à partir d'un plan en attente.
+        if not seen_initiators and raid_missing and lvm_missing:
+            created["pending"] = True
+            add_alert(paths, "info", "layout en attente : aucun initiateur vu")
+            out["layout"] = "aucun initiateur"
+        else:
+            if raid_missing:
+                _write_json(paths.conf / "raid.json", layout["raid"], 0o644)
+                created["raid"] = bool(layout["raid"]["arrays"])
+            if lvm_missing:
+                _write_json(paths.conf / "lvm.json", layout["lvm"], 0o644)
+                created["lvm"] = bool(layout["lvm"]["groups"])
     out["created"] = created
     return out
 

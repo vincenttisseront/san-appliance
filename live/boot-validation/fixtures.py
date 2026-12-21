@@ -97,6 +97,36 @@ def umount_image(mountpoint):
     subprocess.run(["umount", str(mountpoint)], check=False, capture_output=True)
 
 
+def write_valid_sanconf(path, serial):
+    format_sanconf(path)
+    mountpoint = path.parent / (path.stem + ".mnt")
+    try:
+        mount_image(path, mountpoint)
+        chosen = {
+            "version": 2,
+            "conf": {
+                "id": "/dev/disk/by-id/virtio-" + serial,
+                "wwn": "",
+                "serial": serial,
+                "size": path.stat().st_size,
+                "block_size": 512,
+            },
+            "data": None,
+        }
+        (mountpoint / "chosen.json").write_text(
+            json.dumps(chosen, indent=2) + "\n", encoding="utf-8"
+        )
+    finally:
+        umount_image(mountpoint)
+        if mountpoint.exists():
+            mountpoint.rmdir()
+
+
+def write_unlabeled_ext4(path):
+    require_tool("mkfs.ext4")
+    run(["mkfs.ext4", "-F", "-q", str(path)])
+
+
 def write_invalid_sanconf(path, kind, serial):
     format_sanconf(path)
     mountpoint = path.parent / (path.stem + ".mnt")
@@ -132,6 +162,107 @@ def write_invalid_sanconf(path, kind, serial):
             (mountpoint / "exports.json").write_text("{", encoding="utf-8")
         else:
             raise FixtureError("unknown invalid SANCONF kind: {}".format(kind))
+    finally:
+        umount_image(mountpoint)
+        if mountpoint.exists():
+            mountpoint.rmdir()
+
+
+RESTORE_WITNESS = b"OPENSAN-WITNESS-RESTORE-2026\n"
+RESTORE_INITIATOR = "iqn.2026-12.local.san:validator"
+RESTORE_TARGET = "iqn.2026-11.local.san:disk0"
+RESTORE_CHAP_USER = "init1"
+RESTORE_ADMIN_IFACE = os.environ.get("SAN_RESTORE_ADMIN_IFACE", "ens3")
+RESTORE_STORAGE_IFACE = os.environ.get("SAN_RESTORE_STORAGE_IFACE", "ens4")
+RESTORE_ADMIN_ADDR = "192.168.10.10/24"
+RESTORE_STORAGE_ADDR = "10.1.0.10/24"
+
+
+def losetup_image(path):
+    require_tool("losetup")
+    proc = run(["losetup", "--find", "--show", str(path)])
+    return proc.stdout.strip()
+
+
+def write_restore_data(path, serial):
+    """Le disque restore-data est préparé dans l'invité : l'hôte n'a pas device-mapper."""
+    return {
+        "id": "/dev/disk/by-id/dm-name-sanvg-sanlv",
+        "wwn": "",
+        "serial": "",
+        "size": None,
+        "block_size": 512,
+        "pv": "/dev/disk/by-id/virtio-" + serial,
+        "prepared": False,
+    }
+
+
+def write_restore_sanconf(path, serial, volume, chap_secret, admin_iface=None, storage_iface=None):
+    format_sanconf(path)
+    mountpoint = path.parent / (path.stem + ".mnt")
+    admin_iface = admin_iface or RESTORE_ADMIN_IFACE
+    storage_iface = storage_iface or RESTORE_STORAGE_IFACE
+    try:
+        mount_image(path, mountpoint)
+        chosen = {
+            "version": 2,
+            "conf": {
+                "id": "/dev/disk/by-id/virtio-" + serial,
+                "wwn": "",
+                "serial": serial,
+                "size": path.stat().st_size,
+                "block_size": 512,
+            },
+            "data": None,
+        }
+        network = {
+            "admin": {"iface": admin_iface, "address": RESTORE_ADMIN_ADDR},
+            "storage": {"iface": storage_iface, "address": RESTORE_STORAGE_ADDR, "mtu": 1500},
+            "storages": [{
+                "iface": storage_iface,
+                "address": RESTORE_STORAGE_ADDR,
+                "mtu": 1500,
+            }],
+        }
+        exports = {
+            "version": 1,
+            "network": network,
+            "targets": [{
+                "iqn": RESTORE_TARGET,
+                "lun": 0,
+                "portal": {"address": "10.1.0.10", "port": 3260},
+                "volume": {
+                    "id": volume["id"],
+                    "wwn": volume.get("wwn") or "",
+                    "serial": volume.get("serial") or "",
+                    "size": volume.get("size"),
+                    "block_size": volume.get("block_size") or 512,
+                },
+                "acls": [{
+                    "initiator": RESTORE_INITIATOR,
+                    "chap_user": RESTORE_CHAP_USER,
+                    "chap_secret_ref": "{}:{}".format(RESTORE_TARGET, RESTORE_INITIATOR),
+                }],
+            }],
+        }
+        secrets = {
+            "{}:{}".format(RESTORE_TARGET, RESTORE_INITIATOR): chap_secret,
+        }
+        (mountpoint / "chosen.json").write_text(json.dumps(chosen, indent=2) + "\n", encoding="utf-8")
+        (mountpoint / "exports.json").write_text(json.dumps(exports, indent=2) + "\n", encoding="utf-8")
+        (mountpoint / "secrets.json").write_text(json.dumps(secrets, indent=2) + "\n", encoding="utf-8")
+        os.chmod(mountpoint / "secrets.json", 0o600)
+        (mountpoint / "raid.json").write_text(
+            json.dumps({"version": 1, "arrays": []}, indent=2) + "\n", encoding="utf-8"
+        )
+        (mountpoint / "lvm.json").write_text(json.dumps({
+            "version": 1,
+            "groups": [{
+                "name": "sanvg",
+                "pvs": [volume["pv"]],
+                "lvs": ["sanlv"],
+            }],
+        }, indent=2) + "\n", encoding="utf-8")
     finally:
         umount_image(mountpoint)
         if mountpoint.exists():
@@ -216,6 +347,29 @@ def build(out_dir):
         "note": "The image carries an ext4 partition. A later guest scenario must mount it; this builder does not boot a VM.",
     }))
 
+    valid_specs = (
+        ("sanconf-valid-a", "sancona"),
+        ("sanconf-valid-b", "sanconb"),
+    )
+    for name, serial in valid_specs:
+        path = out_dir / (name + ".raw")
+        write_blank(path, SIZE_512_MIB)
+        write_valid_sanconf(path, serial)
+        fixtures.append(record(name, path, {
+            "kind": "valid-sanconf",
+            "serial": serial,
+            "expected_bytes": SIZE_512_MIB,
+        }))
+
+    missing_path = out_dir / "sanconf-missing-label.raw"
+    write_blank(missing_path, SIZE_512_MIB)
+    write_unlabeled_ext4(missing_path)
+    fixtures.append(record("sanconf-missing-label", missing_path, {
+        "kind": "missing-label",
+        "serial": "nolabel",
+        "expected_bytes": SIZE_512_MIB,
+    }))
+
     invalid_kinds = (
         ("sanconf-truncated-chosen", "truncated-chosen", "badtrunc"),
         ("sanconf-version-1", "version-1", "badver"),
@@ -232,6 +386,31 @@ def build(out_dir):
             "serial": serial,
             "expected_bytes": SIZE_512_MIB,
         }))
+
+    restore_data = out_dir / "restore-data.raw"
+    write_blank(restore_data, SIZE_512_MIB)
+    restore_identity = write_restore_data(restore_data, "restoredata")
+    fixtures.append(record("restore-data", restore_data, {
+        "kind": "restore-data",
+        "serial": "restoredata",
+        "expected_bytes": SIZE_512_MIB,
+        "volume": restore_identity,
+        "witness": RESTORE_WITNESS.decode("ascii").strip(),
+        "prepared": False,
+    }))
+
+    restore_conf = out_dir / "sanconf-restore.raw"
+    write_blank(restore_conf, SIZE_512_MIB)
+    fixtures.append(record("sanconf-restore", restore_conf, {
+        "kind": "restore-sanconf",
+        "serial": "restoreconf",
+        "expected_bytes": SIZE_512_MIB,
+        "initiator": RESTORE_INITIATOR,
+        "target": RESTORE_TARGET,
+        "chap_user": RESTORE_CHAP_USER,
+        "witness": RESTORE_WITNESS.decode("ascii").strip(),
+        "prepared": False,
+    }))
 
     manifest = {
         "track": "24.04-live",

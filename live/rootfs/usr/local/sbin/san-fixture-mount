@@ -1,0 +1,32 @@
+#!/bin/sh
+# Monte le fixture SANMOUNT en lecture seule avant l'auto-boot.
+# Sans san.fixture=mount-sanmount, ce service ne touche aucun disque.
+set -eu
+
+cmdline=$(cat /proc/cmdline)
+case " $cmdline " in
+    *" san.fixture=mount-sanmount "*) ;;
+    *) exit 0 ;;
+esac
+
+i=0
+dev=""
+while [ "$i" -lt 20 ]; do
+    dev=$(blkid -t LABEL=SANMOUNT -o device 2>/dev/null | head -n 1 || true)
+    if [ -n "$dev" ]; then
+        break
+    fi
+    i=$((i + 1))
+    sleep 1
+done
+if [ -z "$dev" ]; then
+    printf '%s\n' "san-fixture: SANMOUNT absent"
+    exit 0
+fi
+
+mkdir -p /mnt/san-fixture
+if mount -o ro,noload,noatime "$dev" /mnt/san-fixture; then
+    printf '%s\n' "san-fixture: mounted $dev on /mnt/san-fixture"
+else
+    printf '%s\n' "san-fixture: mount refused $dev"
+fi

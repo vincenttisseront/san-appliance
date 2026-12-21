@@ -20,18 +20,107 @@ from san_tui.perf import assert_kept_safe, render_table
 from san_tui.mode import diagnostic, enter_diagnostic, refuse_invalid_exports
 from san_tui.persist import PersistError, _read_json, _write_json, load_choice, rollback_files
 from san_tui.raid import RaidError, apply_raid_comfort, plan_assemble
+from san_tui.sanconf import (
+    AMBIGUITY_REASON,
+    candidate_diagnostics,
+    decide_sanconf,
+    parse_blkid_export,
+    sanconf_candidates,
+)
 from san_tui.toram import decide as toram_decide
 
 
+def discover_sanconf(probe=None):
+    """Tous les périphériques LABEL=SANCONF. findfs seul n'est pas la liste."""
+    proc = subprocess.run(
+        ["blkid", "-t", "LABEL=SANCONF", "-o", "export"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode not in (0, 2):
+        return None
+    volumes = []
+    if probe is not None:
+        try:
+            volumes = probe.list_volumes()
+        except Exception:
+            volumes = []
+    return sanconf_candidates(parse_blkid_export(proc.stdout or ""), volumes)
+
+
+def wait_sanconf_decision(probe=None, timeout=20):
+    """Attend que la liste des labels se stabilise. Deux candidats restent ambigus."""
+    deadline = time.time() + timeout
+    last = None
+    stable_since = None
+    latest = decide_sanconf([])
+    while time.time() < deadline:
+        found = discover_sanconf(probe)
+        if found is None:
+            return {
+                "state": "unreadable",
+                "selected": None,
+                "candidates": [],
+                "reason": "liste SANCONF illisible",
+            }
+        latest = decide_sanconf(found)
+        signature = tuple(item.get("path") for item in latest["candidates"])
+        if latest["state"] == "ambiguous":
+            time.sleep(1)
+            again = discover_sanconf(probe)
+            if again is None:
+                return {
+                    "state": "unreadable",
+                    "selected": None,
+                    "candidates": latest["candidates"],
+                    "reason": "liste SANCONF illisible",
+                }
+            return decide_sanconf(again)
+        if signature == last and latest["state"] == "single":
+            if stable_since is not None and time.time() - stable_since >= 2:
+                return latest
+        else:
+            last = signature
+            stable_since = time.time()
+        time.sleep(0.5)
+    found = discover_sanconf(probe)
+    if found is None:
+        return {
+            "state": "unreadable",
+            "selected": None,
+            "candidates": [],
+            "reason": "liste SANCONF illisible",
+        }
+    return decide_sanconf(found)
+
+
 def bind_medium(paths, probe):
-    """Monte SANCONF seulement si l'identifiant enregistré est celui du disque."""
+    """Monte SANCONF seulement si un seul label existe et si l'identifiant colle."""
     paths.ensure_runtime()
     state_path = paths.run / "medium-state.json"
-    dev = _find_label("SANCONF")
-    if not dev:
-        _state(state_path, False, "aucun support étiqueté SANCONF")
+    decision = wait_sanconf_decision(probe)
+    if decision["state"] == "unreadable":
+        _state(state_path, False, decision["reason"], decision)
+        add_alert(paths, "error", decision["reason"])
+        return {"ok": False, "reason": decision["reason"], "candidates": []}
+    if decision["state"] == "absent":
+        _state(state_path, False, "aucun support étiqueté SANCONF", decision)
         add_alert(paths, "info", "aucun support de conf choisi : rien n'est exporté")
-        return {"ok": False, "reason": "aucun support étiqueté SANCONF"}
+        return {"ok": False, "reason": "aucun support étiqueté SANCONF", "candidates": []}
+    if decision["state"] == "ambiguous":
+        detail = candidate_diagnostics(decision["candidates"])
+        reason = "{} : {}".format(AMBIGUITY_REASON, detail)
+        _state(state_path, False, reason, decision)
+        add_alert(paths, "error", reason)
+        add_alert(paths, "info", "ambiguïté SANCONF : aucun support n'est monté, rien n'est exporté")
+        return {
+            "ok": False,
+            "reason": reason,
+            "state": "ambiguous",
+            "candidates": decision["candidates"],
+        }
+    dev = decision["selected"]["path"]
     device = None
     for _ in range(15):
         device = _volume_for_path(probe, dev)
@@ -599,23 +688,16 @@ def _share(paths):
     return paths.root / "usr/share/san"
 
 
-def _state(path, ok, reason):
+def _state(path, ok, reason, decision=None):
+    payload = {"ok": ok, "reason": reason}
+    if decision:
+        payload["state"] = decision.get("state")
+        payload["candidates"] = decision.get("candidates") or []
     path.write_text(
-        json.dumps({"ok": ok, "reason": reason}, ensure_ascii=False) + "\n",
+        json.dumps(payload, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
     os.chmod(path, 0o644)
-
-
-def _find_label(label):
-    proc = subprocess.run(
-        ["findfs", "LABEL={}".format(label)],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    found = proc.stdout.strip()
-    return found or ""
 
 
 def _mount(dev, target, options):

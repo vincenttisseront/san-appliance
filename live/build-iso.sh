@@ -77,6 +77,7 @@ cp -a "$REPO_ROOT/docs/first-boot.md" "$ROOT/usr/share/san/first-boot.txt"
 cp -a "$REPO_ROOT/docs/rollback.md" "$ROOT/usr/share/san/rollback.txt"
 chmod 0755 \
     "$ROOT/usr/local/sbin/san-live-boot" \
+    "$ROOT/usr/local/sbin/san-fixture-mount" \
     "$ROOT/usr/local/sbin/san-conf-bind" \
     "$ROOT/usr/local/sbin/san-net-apply" \
     "$ROOT/usr/local/sbin/san-restore-boot" \
@@ -199,6 +200,7 @@ systemctl --root="$ROOT" enable \
     san-chap-rotate.timer \
     san-portal-watch.service \
     san-lacp.service \
+    san-fixture-mount.service \
     san-auto.service \
     san-auto-layout.service \
     san-release-boot.service \
