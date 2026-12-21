@@ -54,8 +54,17 @@ def format_refusal(volume):
     return None
 
 
+_BLANK_SIGNATURES = {"", "blank"}
+_BLANK_PTTYPES = {"", "none"}
+
+
 def export_refusal(volume):
-    """None si le disque peut être exporté. Il n'a pas besoin d'être vierge."""
+    """None si le chemin d'export automatique peut prendre ce disque.
+
+    L'export automatique n'accepte qu'un disque entier dont la sonde établit
+    qu'il est vierge. Une table GPT ou DOS, un système de fichiers, ou une
+    sonde illisible refuse le disque. Le chemin manuel reste dans safety.py.
+    """
     if not volume:
         return "volume absent"
     if volume.get("boot"):
@@ -64,12 +73,23 @@ def export_refusal(volume):
         return "disque occupé"
     if is_partition(volume.get("kernel") or ""):
         return "partition refusée"
+    if "signature" not in volume or volume.get("signature") is None:
+        return "signature inconnue"
+    signature = volume.get("signature")
+    if signature not in _BLANK_SIGNATURES:
+        return "disque non vierge"
+    if "pttype" not in volume or volume.get("pttype") is None:
+        return "table de partitions inconnue"
+    pttype = str(volume.get("pttype") or "").strip().lower()
+    if pttype not in _BLANK_PTTYPES:
+        return "table de partitions présente ({})".format(pttype)
     size = volume.get("size") or 0
     if size < MIN_DATA_BYTES:
         return "disque trop petit pour un support de données"
     if not (volume.get("wwn") or volume.get("serial")):
         return "WWN et série absents"
-    if not str(volume.get("id") or "").startswith("/dev/disk/by-id/"):
+    stable = str(volume.get("id") or "")
+    if not stable.startswith("/dev/disk/by-id/"):
         return "identifiant stable manquant"
     return None
 

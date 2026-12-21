@@ -69,6 +69,7 @@ def disk(name, size, boot=False, signature=""):
         "boot": boot,
         "kind": "block",
         "signature": signature,
+        "pttype": "",
     }
 
 
