@@ -11,3 +11,6 @@ noble-security 3956a6dcea5b9a641cc7452c0a7618001ffd1c299f52ca9b03dfe90568f790d2 
 # 2026-12-21 Batch C layout fix: documented in docs/apt-pin-decision-2026-12-21-batch-c-lvm.md
 noble-updates 875843909b377ac761941d64800ea34ef3dc05e0377a9daa82181854ef6378f9 archive-ubuntu-noble-updates-2026-12-21
 noble-security ff9e1241bebf5834c5f3d95151af9322a4fbc83b32f45408f868751b5bdd79f7 security-ubuntu-noble-security-2026-12-21-pm
+# 2026-12-23 Scenario N network bootstrap: documented in docs/apt-pin-decision-2026-12-23-n-network.md
+noble-updates 9e53b1ed09678b837984182ec140b43eeeb4546bebe09aa121a0bb30f4e383e6 archive-ubuntu-noble-updates-2026-12-23
+noble-security 26e8add414cb94d7d439617a3cadcd5e0825ce97753b4c77f84980415e347793 security-ubuntu-noble-security-2026-12-23

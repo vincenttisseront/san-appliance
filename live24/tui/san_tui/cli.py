@@ -91,6 +91,7 @@ def main(argv=None):
     sub.add_parser("webui-unlock", help="lever le verrou de la WebUI")
     sub.add_parser("auto-boot", help="choisit disque et réseau, sans formulaire")
     sub.add_parser("auto-layout", help="enregistre RAID, LVM et exports manquants")
+    sub.add_parser("discover-initiators", help="noter les initiateurs vus, sans créer d'export")
     sub.add_parser("release-boot", help="applique une release plus récente, sans bloquer iSCSI")
     sub.add_parser("release-health", help="contrôle le portail puis revient d'un slot si besoin")
     sub.add_parser("publish-status", help="écrit la vue publique des exports")
@@ -309,6 +310,8 @@ def main(argv=None):
             return _print(_auto_boot(paths, probe))
         if args.command == "auto-layout":
             return _print(_auto_layout(paths, probe))
+        if args.command == "discover-initiators":
+            return _print(_discover_initiators(paths))
         if args.command == "esos-import":
             return _print(_esos_import(paths, probe, args.file))
         if args.command == "undo":
@@ -630,10 +633,32 @@ def _auto_boot(paths, probe):
         return {"skipped": exc.__class__.__name__}
 
 
+def _discover_initiators(paths):
+    from san_tui.alerts import add_alert
+    from san_tui.discover import discover_initiators, discovery_address
+    from san_tui.runtime import diagnostic, medium_ok
+    if diagnostic(paths):
+        return {"skipped": "diagnostic", "seen": []}
+    if not medium_ok(paths):
+        return {"skipped": "support refusé", "seen": []}
+    if (paths.conf / "exports.json").is_file():
+        print("san-discover: export déjà enregistré")
+        return {"skipped": "export déjà enregistré", "seen": []}
+    address = discovery_address(paths)
+    print("san-discover: découverte lancée {}".format(address or "sans adresse"))
+    result = discover_initiators(paths, address)
+    if result.get("seen"):
+        print("san-discover: initiateur vu {}".format(", ".join(result["seen"])))
+        add_alert(paths, "info", "initiateur vu : {}".format(result["seen"][0]))
+    else:
+        print("san-discover: {}".format(result.get("reason") or "aucun initiateur vu"))
+    return result
+
+
 def _auto_layout(paths, probe):
     from pathlib import Path
     import subprocess
-    from san_tui.autoboot import ensure_recorded, layout_commands, publish_status
+    from san_tui.autoboot import ensure_recorded, layout_commands, publish_status, refresh_export_identity
     from san_tui.evolve import import_esos_iscsi, seen_names
     from san_tui.runtime import diagnostic
     if diagnostic(paths):
@@ -659,6 +684,15 @@ def _auto_layout(paths, probe):
     if paths.root == Path("/") and (created.get("raid") or created.get("lvm")):
         for cmd in layout_commands(layout):
             subprocess.run(cmd, input="yes\n", text=True, check=False)
+        # layout_commands désactive le VG. La sonde ne voit le LV qu'après activation.
+        for group in (layout.get("lvm") or {}).get("groups") or []:
+            name = group.get("name") or ""
+            if name:
+                subprocess.run(["vgchange", "-ay", name], check=False)
+        if not refresh_export_identity(paths, probe):
+            import time
+            time.sleep(1)
+            refresh_export_identity(paths, probe)
     incoming = paths.conf / "incoming-esos.json"
     if incoming.is_file():
         try:

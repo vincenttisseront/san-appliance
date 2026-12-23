@@ -230,7 +230,7 @@ def _target_problem(target, plan, probe, secrets, claimed, extras=True, paths=No
     if reason:
         return reason
     try:
-        assert_usable(current)
+        assert_usable(_usable_export_volume(current))
     except SafetyError as exc:
         return str(exc)
     acls = target.get("acls") or []
@@ -300,7 +300,7 @@ class RtslibBackend:
         if reason:
             raise ExportError(reason)
         try:
-            assert_usable(volume)
+            assert_usable(_usable_export_volume(volume))
         except SafetyError as exc:
             raise ExportError(str(exc)) from exc
         safe = _safe_name(target["iqn"])
@@ -452,7 +452,7 @@ def _map_extras(tpg, target, probe, secret):
             reason = identity_problem(volume, current, "volume")
         if current and not reason:
             try:
-                assert_usable(current)
+                assert_usable(_usable_export_volume(current))
             except SafetyError as exc:
                 reason = str(exc)
         if current and not reason:
@@ -486,6 +486,31 @@ def _bind_address(target, probe):
         return bind_address(target, plan, probe)
     except Exception:
         return target["portal"]["address"]
+
+
+def _usable_export_volume(volume):
+    """Un LV ouvert par san-crypt reste exportable : le holder est le mapper."""
+    if not volume:
+        return volume
+    holders = list(volume.get("holders") or [])
+    if not holders:
+        return volume
+    if volume.get("mounts"):
+        return volume
+    if not all(str(name).startswith("dm-") or str(name).startswith("san-crypt-") for name in holders):
+        return volume
+    try:
+        from san_tui.luks import exported_path, mapper_name
+        mapped = exported_path(volume)
+        expected_name = mapper_name(volume)
+    except Exception:
+        return volume
+    if mapped and mapped != volume.get("path") and Path(mapped).name == expected_name:
+        usable = dict(volume)
+        usable["holders"] = []
+        usable["active"] = False
+        return usable
+    return volume
 
 
 def _export_device(volume):

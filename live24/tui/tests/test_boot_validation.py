@@ -5,9 +5,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import os
+
 from san_tui.autoboot import ensure_recorded
+from san_tui.discover import initiator_from_login, record_initiator
 from san_tui.evolve import export_refusal, format_refusal, pick_data_disk
+from san_tui.iscsi import RecordingBackend, add_export, plan_export, restore
+from san_tui.luks import mapper_name
+from san_tui.netboot import load_network_plan, network_bootstrap_allowed
 from san_tui.paths import SanPaths
+from san_tui.persist import select_support
 
 SIZE_511_MIB = 535822336
 SIZE_512_MIB = 536870912
@@ -252,6 +259,189 @@ class RecordedExportTests(unittest.TestCase):
         self.assertTrue((paths.conf / "raid.json").is_file())
         self.assertTrue((paths.conf / "lvm.json").is_file())
         self.assertTrue((paths.conf / "exports.json").is_file())
+        lvm = json.loads((paths.conf / "lvm.json").read_text(encoding="utf-8"))
+        self.assertEqual(lvm["groups"][0]["name"], "sanvg")
+        self.assertEqual(lvm["groups"][0]["pvs"], ["/dev/disk/by-id/data"])
+        exports = json.loads((paths.conf / "exports.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            exports["targets"][0]["volume"]["id"],
+            "/dev/disk/by-id/dm-name-sanvg-sanlv",
+        )
+        self.assertIsNone(exports["targets"][0]["volume"]["size"])
+
+
+class NetworkBootstrapTests(unittest.TestCase):
+    def test_accepted_sanconf_without_exports_permits_network_bootstrap(self):
+        allowed, reason = network_bootstrap_allowed({"ok": True, "reason": "identifiant conforme"})
+        self.assertTrue(allowed)
+        self.assertEqual(reason, "support accepté")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        paths = SanPaths(tmp.name)
+        paths.conf.mkdir(parents=True)
+        paths.etc.mkdir(parents=True)
+        (paths.etc / "network.json").write_text(json.dumps({
+            "admin": {"iface": "ens3", "address": ""},
+            "storage": {"iface": "ens4", "address": ""},
+        }), encoding="utf-8")
+        plan, source = load_network_plan(paths)
+        self.assertEqual(source, "network.json")
+        self.assertEqual(plan["storage"]["address"], "10.1.0.10/24")
+        self.assertEqual(plan["admin"]["address"], "192.168.10.10/24")
+        self.assertFalse((paths.conf / "exports.json").is_file())
+
+    def test_invalid_sanconf_does_not_permit_network_bootstrap(self):
+        allowed, reason = network_bootstrap_allowed({
+            "ok": False,
+            "reason": "support de conf illisible",
+        })
+        self.assertFalse(allowed)
+        self.assertEqual(reason, "support de conf illisible")
+
+    def test_ambiguous_sanconf_does_not_permit_network_bootstrap(self):
+        allowed, _reason = network_bootstrap_allowed({
+            "ok": False,
+            "reason": "plusieurs supports étiquetés SANCONF",
+        })
+        self.assertFalse(allowed)
+
+    def test_diagnostic_does_not_permit_network_bootstrap(self):
+        allowed, reason = network_bootstrap_allowed({"ok": True}, diagnostic=True)
+        self.assertFalse(allowed)
+        self.assertEqual(reason, "diagnostic")
+
+
+class InitiatorDiscoveryTests(unittest.TestCase):
+    def test_login_payload_yields_initiator_iqn(self):
+        payload = b"\x43\x00InitiatorName=iqn.2026-11.local.client:host\x00TargetName=iqn.2026-11.local.san:disk0\x00"
+        self.assertEqual(initiator_from_login(payload), "iqn.2026-11.local.client:host")
+
+    def test_discovery_writes_seen_initiators(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        paths = SanPaths(tmp.name)
+        paths.ensure_runtime()
+        paths.conf.mkdir(parents=True)
+        record_initiator(paths, "iqn.2026-11.local.client:host")
+        seen = (paths.conf / "seen-initiators").read_text(encoding="utf-8")
+        self.assertIn("iqn.2026-11.local.client:host", seen.split())
+        auto = json.loads((paths.run / "auto-boot.json").read_text(encoding="utf-8"))
+        self.assertIn("iqn.2026-11.local.client:host", auto["initiators"])
+        self.assertFalse((paths.conf / "exports.json").is_file())
+        self.assertFalse((paths.conf / "lvm.json").is_file())
+
+
+class _RestoreProbe:
+    def __init__(self, volumes):
+        self.volumes = list(volumes)
+
+    def list_volumes(self):
+        return list(self.volumes)
+
+    def get_volume(self, stable_id):
+        needle = stable_id.split("/")[-1]
+        for item in self.volumes:
+            if item["id"] == stable_id or item["id"].endswith("/" + needle):
+                return item
+        return None
+
+    def list_interfaces(self):
+        return [{"name": "stor0", "addresses": ["10.1.0.10/24"], "operstate": "up", "mac": "02:00:00:00:00:02"}]
+
+    def interface_has_address(self, iface, address):
+        return iface == "stor0" and address == "10.1.0.10"
+
+    def firmware(self):
+        return {"bios_version": "1.2.3", "product_name": "test"}
+
+
+class CryptHeldRestoreTests(unittest.TestCase):
+    def _record_export(self, paths, conf, data):
+        select_support(paths, "conf", conf, conf["id"])
+        plan = {
+            "admin": {"iface": "admin0", "address": "192.168.10.10/24"},
+            "storage": {"iface": "stor0", "address": "10.1.0.10/24"},
+        }
+        target = plan_export(
+            data, {"address": "10.1.0.10"}, "iqn.2026-11.local.san:disk0",
+            "iqn.2026-11.local.client:host", "client1",
+        )
+        add_export(paths, plan, target, "chap-secret-ok", data["id"])
+
+    def _use_crypt_map(self, tmp, volume, mapped):
+        map_path = Path(tmp.name) / "crypt-open.json"
+        map_path.write_text(json.dumps({volume["id"]: str(mapped)}), encoding="utf-8")
+        previous = os.environ.get("SAN_CRYPT_MAP")
+        os.environ["SAN_CRYPT_MAP"] = str(map_path)
+
+        def restore_env():
+            if previous is None:
+                os.environ.pop("SAN_CRYPT_MAP", None)
+            else:
+                os.environ["SAN_CRYPT_MAP"] = previous
+
+        self.addCleanup(restore_env)
+
+    def test_crypt_opened_lv_remains_exportable(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        paths = SanPaths(tmp.name)
+        conf = disk("conf", SIZE_512_MIB, kernel="vda")
+        data = disk("dm-name-sanvg-sanlv", SIZE_512_MIB, kernel="dm-0", path="/dev/dm-0")
+        self._record_export(paths, conf, data)
+        mapped = Path(tmp.name) / mapper_name(data)
+        mapped.write_text("crypt\n", encoding="utf-8")
+        self._use_crypt_map(tmp, data, mapped)
+        held = dict(data)
+        held["holders"] = ["dm-1"]
+        held["active"] = True
+        backend = RecordingBackend()
+        report = restore(paths, _RestoreProbe([conf, held]), backend)
+        self.assertEqual(backend.applied, ["iqn.2026-11.local.san:disk0"])
+        self.assertEqual(report["exported"], ["iqn.2026-11.local.san:disk0"])
+
+    def test_held_volume_without_crypt_map_is_refused(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        paths = SanPaths(tmp.name)
+        conf = disk("conf", SIZE_512_MIB, kernel="vda")
+        data = disk("dm-name-sanvg-sanlv", SIZE_512_MIB, kernel="dm-0", path="/dev/dm-0")
+        self._record_export(paths, conf, data)
+        previous = os.environ.get("SAN_CRYPT_MAP")
+        os.environ["SAN_CRYPT_MAP"] = str(Path(tmp.name) / "missing-crypt-open.json")
+
+        def restore_env():
+            if previous is None:
+                os.environ.pop("SAN_CRYPT_MAP", None)
+            else:
+                os.environ["SAN_CRYPT_MAP"] = previous
+
+        self.addCleanup(restore_env)
+        held = dict(data)
+        held["holders"] = ["dm-1"]
+        held["active"] = True
+        backend = RecordingBackend()
+        report = restore(paths, _RestoreProbe([conf, held]), backend)
+        self.assertEqual(backend.applied, [])
+        self.assertEqual(report["skipped"][0]["reason"], "volume actif refusé")
+
+    def test_foreign_holder_is_not_treated_as_crypt(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        paths = SanPaths(tmp.name)
+        conf = disk("conf", SIZE_512_MIB, kernel="vda")
+        data = disk("dm-name-sanvg-sanlv", SIZE_512_MIB, kernel="dm-0", path="/dev/dm-0")
+        self._record_export(paths, conf, data)
+        expected = Path(tmp.name) / mapper_name(data)
+        expected.write_text("crypt\n", encoding="utf-8")
+        self._use_crypt_map(tmp, data, expected)
+        held = dict(data)
+        held["holders"] = ["md0"]
+        held["active"] = True
+        backend = RecordingBackend()
+        report = restore(paths, _RestoreProbe([conf, held]), backend)
+        self.assertEqual(backend.applied, [])
+        self.assertEqual(report["skipped"][0]["reason"], "volume actif refusé")
 
 
 if __name__ == "__main__":

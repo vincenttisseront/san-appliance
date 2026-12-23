@@ -70,6 +70,8 @@ def auto_boot(paths, volumes, interfaces, diagnostic=False, label_present=False,
         add_alert(paths, "info", "réseau non choisi : {}".format(net_reason))
         result["network"] = net_reason
     else:
+        from san_tui.netboot import complete_addresses
+        plan = complete_addresses(plan)
         _write_json(paths.etc / "network.json", _public_network(plan), 0o644)
         result["network"] = plan["storage"]["iface"]
     reserved = []
@@ -120,9 +122,33 @@ def ensure_recorded(paths, volumes, seen_initiators, seen_hosts, modules_nvme=Fa
     conf_id = _conf_id(paths)
     data = [item for item in data if item.get("id") != conf_id]
     out = {"exports": "inchangé", "nvme": "inchangé"}
+    created = {"raid": False, "lvm": False, "layout": None, "pending": False}
+    raid_missing = not (paths.conf / "raid.json").is_file()
+    lvm_missing = not (paths.conf / "lvm.json").is_file()
+    if raid_missing or lvm_missing:
+        # Le layout se décide avant l'export. Sinon le disque exporté est
+        # réservé et raid.json / lvm.json restent vides.
+        reserved = [conf_id] if conf_id else []
+        layout = plan_free_layout(volumes, reserved)
+        created["layout"] = layout
+        # Un layout déjà enregistré se restaure. Un layout neuf attend un initiateur.
+        # Ne pas écrire raid.json ni lvm.json tant que le plan est différé :
+        # san-raid et san-lvm ne doivent rien créer à partir d'un plan en attente.
+        if not seen_initiators and raid_missing and lvm_missing:
+            created["pending"] = True
+            add_alert(paths, "info", "layout en attente : aucun initiateur vu")
+            out["layout"] = "aucun initiateur"
+        else:
+            if raid_missing:
+                _write_json(paths.conf / "raid.json", layout["raid"], 0o644)
+                created["raid"] = bool(layout["raid"]["arrays"])
+            if lvm_missing:
+                _write_json(paths.conf / "lvm.json", layout["lvm"], 0o644)
+                created["lvm"] = bool(layout["lvm"]["groups"])
     exports_path = paths.conf / "exports.json"
     if not exports_path.is_file():
-        pairs, skipped = assign_exports(storages, data)
+        export_volumes = _layout_export_volumes(paths, data)
+        pairs, skipped = assign_exports(storages, export_volumes)
         if not seen_initiators:
             add_alert(paths, "info", "export en attente : aucun initiateur vu")
             out["exports"] = "aucun initiateur"
@@ -151,30 +177,74 @@ def ensure_recorded(paths, volumes, seen_initiators, seen_hosts, modules_nvme=Fa
                 out["nvme"] = reason
             else:
                 out["nvme"] = _write_nvme(paths, network, pairs[0], seen_hosts[0])
-    created = {"raid": False, "lvm": False, "layout": None, "pending": False}
-    raid_missing = not (paths.conf / "raid.json").is_file()
-    lvm_missing = not (paths.conf / "lvm.json").is_file()
-    if raid_missing or lvm_missing:
-        reserved = [conf_id] if conf_id else []
-        reserved.extend(_used_volume_ids(paths))
-        layout = plan_free_layout(volumes, reserved)
-        created["layout"] = layout
-        # Un layout déjà enregistré se restaure. Un layout neuf attend un initiateur.
-        # Ne pas écrire raid.json ni lvm.json tant que le plan est différé :
-        # san-raid et san-lvm ne doivent rien créer à partir d'un plan en attente.
-        if not seen_initiators and raid_missing and lvm_missing:
-            created["pending"] = True
-            add_alert(paths, "info", "layout en attente : aucun initiateur vu")
-            out["layout"] = "aucun initiateur"
-        else:
-            if raid_missing:
-                _write_json(paths.conf / "raid.json", layout["raid"], 0o644)
-                created["raid"] = bool(layout["raid"]["arrays"])
-            if lvm_missing:
-                _write_json(paths.conf / "lvm.json", layout["lvm"], 0o644)
-                created["lvm"] = bool(layout["lvm"]["groups"])
     out["created"] = created
     return out
+
+
+def _layout_export_volumes(paths, data):
+    """Le backend exporté est le LV ou le RAID enregistré, pas le PV brut."""
+    lvm = _read(paths.conf / "lvm.json") or {}
+    raid = _read(paths.conf / "raid.json") or {}
+    by_id = {item.get("id"): item for item in data or []}
+    volumes = []
+    for array in raid.get("arrays") or []:
+        name = array.get("name") or ""
+        if not name:
+            continue
+        volumes.append({
+            "id": "/dev/disk/by-id/md-name-{}".format(name),
+            "wwn": "",
+            "serial": name,
+            "size": None,
+            "block_size": 512,
+            "kind": "block",
+            "mounts": [],
+            "holders": [],
+            "active": False,
+            "boot": False,
+        })
+    for group in lvm.get("groups") or []:
+        name = group.get("name") or ""
+        lvs = group.get("lvs") or []
+        pvs = group.get("pvs") or []
+        if not name or not lvs:
+            continue
+        base = by_id.get(pvs[0]) if pvs else {}
+        volumes.append({
+            "id": "/dev/disk/by-id/dm-name-{}-{}".format(name, lvs[0]),
+            "wwn": "",
+            "serial": "dm-name-{}-{}".format(name, lvs[0]),
+            "size": None,
+            "block_size": (base or {}).get("block_size") or 512,
+            "kind": "block",
+            "mounts": [],
+            "holders": [],
+            "active": False,
+            "boot": False,
+        })
+    return volumes or list(data or [])
+
+
+def refresh_export_identity(paths, probe):
+    """Après création du LV, enregistre la série et la taille vues par la sonde."""
+    path = paths.conf / "exports.json"
+    document = _read(path)
+    if not isinstance(document, dict):
+        return False
+    changed = False
+    for target in document.get("targets") or []:
+        volume = target.get("volume") or {}
+        current = probe.get_volume(volume.get("id")) if probe is not None else None
+        if not current:
+            continue
+        for key in ("wwn", "serial", "size", "block_size"):
+            if volume.get(key) != current.get(key):
+                volume[key] = current.get(key)
+                changed = True
+        target["volume"] = volume
+    if changed:
+        _write_json(path, document, 0o644)
+    return changed
 
 
 def publish_status(paths):

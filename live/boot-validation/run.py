@@ -19,9 +19,12 @@ from pathlib import Path
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 OTP_LINE = re.compile(r"san-otp: user=sanadmin password=([A-Za-z0-9]+)")
+CHAP_LINE = re.compile(r"san-chap: user=init1 password=([A-Za-z0-9]+)")
 WEBUI_LINE = re.compile(
     r"(san-webui: viewer=\S+ password=)[A-Za-z0-9]+( release=\S+ password=)[A-Za-z0-9]+"
 )
+FIRST_EXPORT_INITIATOR = "iqn.2026-11.local.client:host"
+FIRST_EXPORT_WITNESS = "OPENSAN-WITNESS-FIRST-EXPORT-2026"
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -205,6 +208,54 @@ SCENARIOS = (
         "expect_restore": True,
         "storage_socket": 13260,
     },
+    {
+        "id": "N0",
+        "name": "sanconf-network-before-export",
+        "fixtures": ["sanconf-valid-a", "blank-512"],
+        "serial_port": 4961,
+        "monitor_port": 4962,
+        "diagnostic": False,
+        "expect_unchanged": False,
+        "expect_data_unchanged": True,
+        "expect_medium_accepted": True,
+        "expect_network_bootstrap": True,
+        "expect_no_export": True,
+        "expect_no_layout": True,
+        "storage_socket": 13261,
+    },
+    {
+        "id": "N1",
+        "name": "initiator-discovery-without-mutation",
+        "fixtures": ["sanconf-valid-a", "blank-512"],
+        "serial_port": 4971,
+        "monitor_port": 4972,
+        "diagnostic": False,
+        "expect_unchanged": False,
+        "expect_data_unchanged": True,
+        "expect_medium_accepted": True,
+        "expect_network_bootstrap": True,
+        "expect_discovery": True,
+        "expect_no_export": True,
+        "expect_no_layout": True,
+        "storage_socket": 13262,
+        "initiator_serial_port": 4973,
+        "initiator_monitor_port": 4974,
+    },
+    {
+        "id": "N2",
+        "name": "first-automatic-export-initiator-present",
+        "fixtures": ["sanconf-valid-a", "blank-512"],
+        "serial_port": 4981,
+        "monitor_port": 4982,
+        "diagnostic": False,
+        "expect_unchanged": False,
+        "expect_medium_accepted": True,
+        "expect_network_bootstrap": True,
+        "expect_first_export": True,
+        "storage_socket": 13263,
+        "initiator_serial_port": 4991,
+        "initiator_monitor_port": 4992,
+    },
 )
 
 
@@ -349,11 +400,21 @@ class SerialLog:
         start = len(self.buf)
         line = "{}; printf '%s:%s\\n' '{}' $?\n".format(command, marker)
         self.send(line.encode())
-        self.wait_for_from(marker + ":", timeout, start)
-        text = ANSI.sub("", self.buf[start:].decode("utf-8", "replace")).replace("\r", "")
-        match = re.search(re.escape(marker) + r":(\d+)", text)
+        pattern = re.compile(re.escape(marker) + r":(\d+)")
+        deadline = time.time() + timeout
+        match = None
+        text = ""
+        while time.time() < deadline:
+            text = ANSI.sub("", self.buf[start:].decode("utf-8", "replace")).replace("\r", "")
+            match = pattern.search(text)
+            if match:
+                break
+            self.pump()
         if match is None:
             raise RunError("unreadable return code for {}".format(command[:80]))
+        drain_deadline = time.time() + 1
+        while time.time() < drain_deadline:
+            self.pump()
         return int(match.group(1)), text[:match.start()]
 
     def close(self):
@@ -363,6 +424,16 @@ class SerialLog:
             except OSError:
                 pass
             self.sock = None
+
+
+def _iface_from_output(text):
+    for line in (text or "").splitlines():
+        if "IFACE " not in line:
+            continue
+        value = line.split("IFACE ", 1)[1].strip().split()
+        if value and value[0] not in ("", "missing"):
+            return value[0]
+    return ""
 
 
 def monitor_command(port, command, timeout=10):
@@ -406,6 +477,7 @@ def redact_serial_log(path, extra_secrets=()):
     raw = Path(path).read_bytes()
     text = raw.decode("utf-8", "replace")
     redacted = OTP_LINE.sub("san-otp: user=sanadmin password=REDACTED", text)
+    redacted = CHAP_LINE.sub("san-chap: user=init1 password=REDACTED", redacted)
     redacted = WEBUI_LINE.sub(r"\1REDACTED\2REDACTED", redacted)
     for secret in extra_secrets:
         if secret:
@@ -472,8 +544,14 @@ def inspect_guest_storage(serial):
         buckets = {key: [] for key in sections.values()}
         for line in output.splitlines():
             stripped = line.strip()
-            if stripped in sections:
-                current = sections[stripped]
+            header = stripped
+            if header not in sections:
+                for name in sections:
+                    if stripped.endswith(" " + name) or stripped.endswith("$" + name):
+                        header = name
+                        break
+            if header in sections:
+                current = sections[header]
                 continue
             if current:
                 buckets[current].append(line.rstrip())
@@ -662,16 +740,29 @@ def boot_guest(iso, disks, serial_port, monitor_port, work, storage_socket=None,
 
 
 def stop_guest(proc, serial, err, monitor_port):
-    monitor_command(monitor_port, "system_powerdown")
-    stop_deadline = time.time() + 60
-    while time.time() < stop_deadline and proc.poll() is None:
-        serial.pump()
-        time.sleep(0.5)
     if proc.poll() is None:
-        monitor_command(monitor_port, "quit")
-        proc.wait(timeout=15)
+        try:
+            monitor_command(monitor_port, "system_powerdown")
+        except RunError:
+            pass
+        stop_deadline = time.time() + 60
+        while time.time() < stop_deadline and proc.poll() is None:
+            serial.pump()
+            time.sleep(0.5)
+        if proc.poll() is None:
+            try:
+                monitor_command(monitor_port, "quit")
+            except RunError:
+                pass
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                pass
     serial.close()
-    err.close()
+    try:
+        err.close()
+    except Exception:
+        pass
     if proc.poll() is None:
         proc.terminate()
         proc.wait(timeout=10)
@@ -769,7 +860,7 @@ def prepare_restore_media(iso, manifest):
     return manifest
 
 
-def current_chap_secret(serial, fallback):
+def current_chap_secret(serial, fallback, target=None, initiator=None):
     """Lit le secret courant. san-chap-rotate peut l'avoir changé après restore."""
     code, text = serial.run("sudo -n cat /var/lib/san/conf/secrets.json", timeout=30)
     if code != 0:
@@ -782,7 +873,7 @@ def current_chap_secret(serial, fallback):
         stored = json.loads(text[start:end + 1])
     except json.JSONDecodeError:
         return fallback
-    ref = "{}:{}".format(RESTORE_TARGET, RESTORE_INITIATOR)
+    ref = "{}:{}".format(target or RESTORE_TARGET, initiator or RESTORE_INITIATOR)
     secret = stored.get(ref) if isinstance(stored, dict) else None
     return secret or fallback
 
@@ -831,10 +922,7 @@ def reconnect_initiator(iso, scenario, disks, secret=None):
             "done; printf 'IFACE %s\\n' \"$iface\"",
             timeout=30,
         )
-        found = ""
-        for line in text.splitlines():
-            if line.strip().startswith("IFACE "):
-                found = line.strip().split(None, 1)[1].strip()
+        found = _iface_from_output(text)
         if found:
             storage_iface = found
         setup = [
@@ -903,6 +991,260 @@ def reconnect_initiator(iso, scenario, disks, secret=None):
             redact_serial_log(work / "serial.log", extra_secrets=(secret,))
 
 
+def inspect_initiator_observation(serial):
+    """Lit seulement ce que le boot a enregistré. N'écrit pas seen-initiators."""
+    command = (
+        "echo SEEN; cat /var/lib/san/conf/seen-initiators 2>/dev/null || echo missing; "
+        "echo DMESG; dmesg | grep -o 'iqn\\.[^[:space:]]*' || true; "
+        "echo ADDR; ip -br addr; "
+        "echo EXPORTS; test -f /var/lib/san/conf/exports.json && echo present || echo absent; "
+        "echo LAYOUT; test -f /var/lib/san/conf/lvm.json && echo lvm-recorded || echo lvm-absent; "
+        "test -f /var/lib/san/conf/raid.json && echo raid-recorded || echo raid-absent; "
+        "echo AUTO; cat /run/san/auto-boot.json 2>/dev/null || echo missing; "
+        "echo NET; cat /run/san/network-state.json 2>/dev/null || echo missing; "
+        "echo ROUTE; ip route; "
+        "echo LINK; ip -br link"
+    )
+    code, output = serial.run("sudo -n sh -c " + json.dumps(command), timeout=60)
+    state = {"command_rc": code, "raw": output[-4000:]}
+    sections = {
+        "SEEN": "seen_initiators",
+        "DMESG": "dmesg_iqns",
+        "ADDR": "addresses",
+        "EXPORTS": "exports_json",
+        "LAYOUT": "layout_files",
+        "AUTO": "auto_boot",
+        "NET": "network_state",
+        "ROUTE": "routes",
+        "LINK": "links",
+    }
+    current = None
+    buckets = {key: [] for key in sections.values()}
+    for line in output.splitlines():
+        stripped = line.strip()
+        header = stripped
+        if header not in sections:
+            for name in sections:
+                if stripped.endswith(" " + name) or stripped.endswith("$" + name):
+                    header = name
+                    break
+        if header in sections:
+            current = sections[header]
+            continue
+        if current:
+            buckets[current].append(line.rstrip())
+    for key, lines in buckets.items():
+        state[key] = "\n".join(lines).strip() or "missing"
+    seen_text = state.get("seen_initiators") or ""
+    dmesg_text = state.get("dmesg_iqns") or ""
+    auto_text = state.get("auto_boot") or ""
+    state["initiator_recorded"] = FIRST_EXPORT_INITIATOR in seen_text.split()
+    state["initiator_in_dmesg"] = FIRST_EXPORT_INITIATOR in dmesg_text
+    state["autoboot_saw_initiator"] = False
+    try:
+        auto = json.loads(auto_text)
+    except (TypeError, json.JSONDecodeError):
+        auto = None
+    if isinstance(auto, dict):
+        state["autoboot_saw_initiator"] = FIRST_EXPORT_INITIATOR in (auto.get("initiators") or [])
+        state["storage_address_present"] = "10.1.0.10" in (state.get("addresses") or "")
+    else:
+        state["storage_address_present"] = "10.1.0.10" in (state.get("addresses") or "")
+    # auto-layout ne lit que seen-initiators. dmesg et auto-boot sont observés à part.
+    state["initiator_detected"] = bool(
+        state["initiator_recorded"]
+        or state["initiator_in_dmesg"]
+        or state["autoboot_saw_initiator"]
+    )
+    return state
+
+
+def start_observing_initiator(iso, scenario):
+    """Démarre l'initiateur et le laisse parler iSCSI. N'écrit rien sur l'appliance."""
+    work = WORK_ROOT / "first-export-initiator"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+    serial_port = int(scenario["initiator_serial_port"])
+    monitor_port = int(scenario["initiator_monitor_port"])
+    socket_port = int(scenario.get("storage_socket") or 13261)
+    command = [
+        QEMU, "-machine", "pc,accel=kvm:tcg", "-cpu", "max", "-m", str(MEMORY_MIB),
+        "-smp", str(SMP), "-display", "none", "-no-reboot", "-boot", "order=d",
+        "-cdrom", str(iso),
+        "-netdev", "user,id=admin,restrict=on,net=192.168.10.0/24",
+        "-device", "virtio-net-pci,netdev=admin,mac=52:54:00:aa:00:11,addr=0x3",
+        "-netdev", "socket,id=stor,connect=127.0.0.1:{}".format(socket_port),
+        "-device", "virtio-net-pci,netdev=stor,mac=52:54:00:aa:00:12,addr=0x4",
+        "-serial", "tcp:127.0.0.1:{},server=on,wait=off".format(serial_port),
+        "-monitor", "tcp:127.0.0.1:{},server=on,wait=off".format(monitor_port),
+    ]
+    (work / "qemu.cmd").write_text(" ".join(command) + "\n", encoding="utf-8")
+    err = open(work / "qemu.err", "w", encoding="utf-8")
+    proc = subprocess.Popen(command, stdout=err, stderr=subprocess.STDOUT, start_new_session=True)
+    serial = SerialLog(serial_port, work / "serial.log")
+    try:
+        serial.connect(90)
+        serial.wait_for("san-live: mode=live", SAN_LIVE_TIMEOUT)
+        serial_login(serial)
+        code, text = serial.run(
+            "iface=''; for n in /sys/class/net/*; do "
+            "[ \"$(cat \"$n/address\")\" = '52:54:00:aa:00:12' ] && iface=$(basename \"$n\"); "
+            "done; printf 'IFACE %s\\n' \"$iface\"",
+            timeout=30,
+        )
+        iface = _iface_from_output(text)
+        if not iface:
+            raise RunError("initiator storage interface missing")
+        setup = [
+            "printf '%s\\n' 'InitiatorName={}' | sudo -n tee /etc/iscsi/initiatorname.iscsi >/dev/null".format(
+                FIRST_EXPORT_INITIATOR
+            ),
+            "sudo -n systemctl restart iscsid || sudo -n systemctl start iscsid || sudo -n iscsid",
+            "sudo -n ip link set {} up".format(iface),
+            "sudo -n ip addr replace 10.1.0.20/24 dev {}".format(iface),
+            "sudo -n sh -c 'nohup sh -c \"while true; do iscsiadm -m discovery -t sendtargets -p 10.1.0.10:3260 >/tmp/san-observe.log 2>&1; sleep 5; done\" >/tmp/san-observe.loop 2>&1 &'",
+        ]
+        for command_text in setup:
+            code, text = serial.run(command_text, timeout=60)
+            if code != 0:
+                raise RunError("initiator observe setup failed: {}".format(text[-200:]))
+        time.sleep(6)
+        code, observe_log = serial.run(
+            "echo OBSERVE; cat /tmp/san-observe.log 2>/dev/null || echo missing; "
+            "echo ADDR; ip -br addr; "
+            "echo IQN; sudo -n cat /etc/iscsi/initiatorname.iscsi",
+            timeout=30,
+        )
+        return {
+            "proc": proc,
+            "serial": serial,
+            "err": err,
+            "iface": iface,
+            "work": work,
+            "command": command,
+            "monitor_port": monitor_port,
+            "observe_setup_rc": code,
+            "observe_setup": observe_log[-1500:],
+        }
+    except Exception:
+        stop_guest(proc, serial, err, monitor_port)
+        if (work / "serial.log").is_file():
+            redact_serial_log(work / "serial.log")
+        raise
+
+
+def reboot_appliance(proc, serial, err, command, work, monitor_port):
+    """Relance l'appliance sur les mêmes disques. -no-reboot interdit system_reset."""
+    stop_guest(proc, serial, err, monitor_port)
+    err = open(work / "qemu.err", "a", encoding="utf-8")
+    proc = subprocess.Popen(command, stdout=err, stderr=subprocess.STDOUT, start_new_session=True)
+    serial.buf = b""
+    time.sleep(1)
+    serial.connect(90)
+    serial.wait_for("san-live: mode=live", SAN_LIVE_TIMEOUT)
+    try:
+        serial.wait_for("san-inventory: written", 180)
+    except RunError:
+        pass
+    deadline = time.time() + SETTLE_SECONDS
+    while time.time() < deadline:
+        serial.pump()
+        if proc.poll() is not None:
+            raise RunError("QEMU exited during appliance reboot")
+        time.sleep(0.5)
+    return proc, err
+
+
+def refresh_initiator_link(observer):
+    """Après relance de l'appliance, repose l'adresse stockage de l'initiateur."""
+    if not observer:
+        return
+    serial = observer["serial"]
+    iface = observer.get("iface") or ""
+    if not iface:
+        return
+    serial.run("sudo -n ip link set {} up".format(iface), timeout=30)
+    serial.run("sudo -n ip addr replace 10.1.0.20/24 dev {}".format(iface), timeout=30)
+
+
+def stop_observing_initiator(observer, extra_secrets=()):
+    if not observer:
+        return
+    stop_guest(observer["proc"], observer["serial"], observer["err"], observer["monitor_port"])
+    log = observer["work"] / "serial.log"
+    if log.is_file():
+        redact_serial_log(log, extra_secrets=extra_secrets)
+
+
+def write_and_reread_first_export(observer, serial_text, appliance_serial):
+    """Après création automatique, l'initiateur écrit puis relit un témoin."""
+    secret = current_chap_secret(
+        appliance_serial, None, target="iqn.2026-11.local.san:disk0", initiator=FIRST_EXPORT_INITIATOR
+    )
+    if not secret:
+        match = CHAP_LINE.search(serial_text or "")
+        if match:
+            secret = match.group(1)
+    if not secret:
+        return {"ok": False, "reason": "CHAP secret from automatic export missing"}
+    serial = observer["serial"]
+    target = "iqn.2026-11.local.san:disk0"
+    # The observe loop keeps calling iscsiadm. Concurrent node updates can
+    # leave CHAP username empty, which the target reports as CHAP_N mismatch.
+    serial.run(
+        "sudo -n pkill -f 'iscsiadm -m discovery' >/dev/null 2>&1 || true",
+        timeout=20,
+    )
+    code, text = serial.run(
+        "sudo -n iscsiadm -m discovery -t sendtargets -p 10.1.0.10:3260",
+        timeout=60,
+    )
+    if code != 0:
+        return {"ok": False, "reason": "iscsi discovery failed", "detail": text[-300:], "secret": secret}
+    code, text = serial.run(
+        "sudo -n iscsiadm -m node -T {} -p 10.1.0.10:3260 -o update "
+        "-n node.session.auth.authmethod -v CHAP "
+        "-n node.session.auth.username -v init1 "
+        "-n node.session.auth.password -v {}".format(target, secret),
+        timeout=40,
+    )
+    if code != 0:
+        return {
+            "ok": False,
+            "reason": "initiator CHAP setup failed",
+            "detail": text.replace(secret, "REDACTED")[-300:],
+            "secret": secret,
+        }
+    code, text = serial.run(
+        "sudo -n iscsiadm -m node -T {} -p 10.1.0.10:3260 --login".format(target),
+        timeout=60,
+    )
+    if code != 0:
+        return {
+            "ok": False,
+            "reason": "iscsi login failed",
+            "detail": text.replace(secret, "REDACTED")[-300:],
+            "secret": secret,
+        }
+    witness = FIRST_EXPORT_WITNESS
+    code, text = serial.run(
+        "dev=''; for i in 1 2 3 4 5 6 7 8 9 10; do "
+        "dev=$(ls /dev/disk/by-path/*iscsi* 2>/dev/null | head -n 1); "
+        "[ -n \"$dev\" ] && break; sleep 1; done; "
+        "printf '%s\\n' '{}' | sudo -n tee \"$dev\" >/dev/null; "
+        "sudo -n dd if=\"$dev\" bs=64 count=1 status=none | tr -d '\\0'".format(witness),
+        timeout=40,
+    )
+    serial.run(
+        "sudo -n iscsiadm -m node -T {} -p 10.1.0.10:3260 --logout".format(target),
+        timeout=40,
+    )
+    if witness not in text:
+        return {"ok": False, "reason": "witness write or reread failed", "detail": text[-300:], "secret": secret}
+    return {"ok": True, "witness": witness, "secret": secret}
+
+
 def run_scenario(scenario, iso, iso_hash, version, manifest):
     work = WORK_ROOT / scenario["name"]
     if work.exists():
@@ -945,8 +1287,19 @@ def run_scenario(scenario, iso, iso_hash, version, manifest):
         "luks": "not-inspected",
     }
     live_secrets = []
+    observer = None
     try:
         serial.connect(90)
+        if scenario.get("expect_first_export") or scenario.get("expect_discovery"):
+            # L'initiateur doit déjà sonder avant le boot appliance, comme un hôte déjà allumé.
+            monitor_command(scenario["monitor_port"], "stop")
+            observer = start_observing_initiator(iso, scenario)
+            guest_state["initiator_observe"] = {
+                "iface": observer.get("iface"),
+                "observe_setup": observer.get("observe_setup"),
+                "qemu_command": observer.get("command"),
+            }
+            monitor_command(scenario["monitor_port"], "cont")
         if scenario.get("diagnostic"):
             serial.wait_for("SAN appliance", 180)
             time.sleep(0.4)
@@ -969,7 +1322,122 @@ def run_scenario(scenario, iso, iso_hash, version, manifest):
             if proc.poll() is not None:
                 raise RunError("QEMU exited before the settle window ended")
             time.sleep(0.5)
+        initiator_observe = guest_state.get("initiator_observe")
         guest_state = inspect_guest_storage(serial)
+        if initiator_observe:
+            guest_state["initiator_observe"] = initiator_observe
+        if scenario.get("expect_network_bootstrap") or scenario.get("expect_discovery") or scenario.get("expect_first_export"):
+            observation = inspect_initiator_observation(serial)
+            guest_state["observation"] = observation
+            if observer:
+                code, observe_now = observer["serial"].run(
+                    "echo OBSERVE; cat /tmp/san-observe.log 2>/dev/null || echo missing; "
+                    "echo ADDR; ip -br addr; "
+                    "ping -c 1 -W 2 10.1.0.10 >/tmp/san-observe-ping.log 2>&1; "
+                    "echo PING; cat /tmp/san-observe-ping.log 2>/dev/null || true",
+                    timeout=60,
+                )
+                observation["initiator_probe_rc"] = code
+                observation["initiator_probe"] = observe_now[-1500:]
+        if scenario.get("expect_discovery"):
+            observation = guest_state.get("observation") or {}
+            if not observation.get("storage_address_present"):
+                guest_state["discovery"] = {
+                    "ok": False,
+                    "stop": "network-not-ready",
+                    "reason": "storage network not ready",
+                }
+            elif not observation.get("initiator_recorded"):
+                guest_state["discovery"] = {
+                    "ok": False,
+                    "stop": "initiator-not-detected",
+                    "reason": "initiator not detected",
+                }
+            elif not observation.get("autoboot_saw_initiator"):
+                guest_state["discovery"] = {
+                    "ok": False,
+                    "reason": "auto-boot.json missing initiator",
+                }
+            else:
+                guest_state["discovery"] = {"ok": True, "initiator": FIRST_EXPORT_INITIATOR}
+        if scenario.get("expect_first_export"):
+            observation = guest_state.get("observation") or {}
+            serial_text_live = serial.text()
+            if not observation.get("storage_address_present"):
+                guest_state["first_export"] = {
+                    "ok": False,
+                    "stop": "network-not-ready",
+                    "reason": "storage network not ready",
+                }
+            elif not observation.get("initiator_recorded"):
+                guest_state["first_export"] = {
+                    "ok": False,
+                    "stop": "initiator-not-detected",
+                    "reason": "initiator not detected",
+                }
+            else:
+                proc, err = reboot_appliance(
+                    proc, serial, err, command, work, scenario["monitor_port"]
+                )
+                stop_observing_initiator(observer)
+                observer = start_observing_initiator(iso, scenario)
+                initiator_observe = {
+                    "iface": observer.get("iface"),
+                    "observe_setup": observer.get("observe_setup"),
+                    "qemu_command": observer.get("command"),
+                }
+                guest_state = inspect_guest_storage(serial)
+                if initiator_observe:
+                    guest_state["initiator_observe"] = initiator_observe
+                observation = inspect_initiator_observation(serial)
+                guest_state["observation_after_create_boot"] = observation
+                serial_text_live = serial.text()
+                layout_recorded = "lvm-recorded" in (observation.get("layout_files") or "") or (
+                    "raid-recorded" in (observation.get("layout_files") or "")
+                )
+                if not layout_recorded:
+                    guest_state["first_export"] = {
+                        "ok": False,
+                        "stop": "layout-not-created",
+                        "reason": "initiator recorded but automatic layout missing",
+                    }
+                elif not export_present(guest_state, serial_text_live):
+                    guest_state["first_export"] = {
+                        "ok": False,
+                        "stop": "export-not-created",
+                        "reason": "initiator recorded but automatic export missing",
+                    }
+                else:
+                    io_result = write_and_reread_first_export(observer, serial_text_live, serial)
+                    if io_result.get("secret"):
+                        live_secrets.append(io_result["secret"])
+                    if not io_result.get("ok"):
+                        guest_state["first_export"] = {
+                            key: value for key, value in io_result.items() if key != "secret"
+                        }
+                    else:
+                        proc, err = reboot_appliance(
+                            proc, serial, err, command, work, scenario["monitor_port"]
+                        )
+                        stop_observing_initiator(observer)
+                        observer = start_observing_initiator(iso, scenario)
+                        restored = inspect_guest_storage(serial)
+                        guest_state["restore_boot"] = restored
+                        if not export_present(restored, serial.text()):
+                            guest_state["first_export"] = {
+                                "ok": False,
+                                "reason": "reboot did not restore the automatic export",
+                            }
+                        else:
+                            reread = write_and_reread_first_export(observer, serial.text(), serial)
+                            if reread.get("secret"):
+                                live_secrets.append(reread["secret"])
+                            guest_state["first_export"] = {
+                                "ok": bool(reread.get("ok")),
+                                "witness": io_result.get("witness"),
+                                "restore_reread": reread.get("ok"),
+                                "reason": "" if reread.get("ok") else (reread.get("reason") or "restore witness mismatch"),
+                            }
         if scenario.get("expect_restore"):
             serial_text_live = serial.text()
             if export_present(guest_state, serial_text_live):
@@ -1099,6 +1567,35 @@ def run_scenario(scenario, iso, iso_hash, version, manifest):
                 reconnect = guest_state.get("reconnect") or {}
                 if not reconnect.get("ok"):
                     reason = reconnect.get("reason") or "initiator reconnect failed"
+        if not reason and scenario.get("expect_network_bootstrap"):
+            observation = (
+                guest_state.get("observation_after_create_boot")
+                or guest_state.get("observation")
+                or {}
+            )
+            serial_now = serial.text() if hasattr(serial, "text") else ""
+            if "10.1.0.10" not in (observation.get("addresses") or ""):
+                reason = "storage address 10.1.0.10 missing"
+                result = "blocked"
+            elif "san-net-apply: support accepté" not in serial_now and "support accepté" not in (observation.get("raw") or ""):
+                # Le journal console peut être dans le serial même après login.
+                if "réseau prêt" not in serial_now and "\"ready\": true" not in (observation.get("network_state") or ""):
+                    reason = "network readiness marker missing"
+                    result = "blocked"
+        if not reason and scenario.get("expect_discovery"):
+            discovery = guest_state.get("discovery") or {}
+            if discovery.get("stop") in ("network-not-ready", "initiator-not-detected"):
+                reason = discovery.get("reason") or "initiator not detected"
+                result = "blocked"
+            elif not discovery.get("ok"):
+                reason = discovery.get("reason") or "initiator discovery failed"
+        if not reason and scenario.get("expect_first_export"):
+            first = guest_state.get("first_export") or {}
+            if first.get("stop") in ("initiator-not-detected", "initiator-not-recorded", "network-not-ready"):
+                reason = first.get("reason") or "initiator not detected"
+                result = "blocked"
+            elif not first.get("ok"):
+                reason = first.get("reason") or "first automatic export failed"
         if not reason and scenario.get("expect_refusal"):
             mounts = guest_state.get("mounts") or ""
             if "san-fixture: mounted" not in serial_text and "/mnt/san-fixture" not in mounts:
@@ -1107,9 +1604,9 @@ def run_scenario(scenario, iso, iso_hash, version, manifest):
                 reason = "explicit refusal reason missing"
         if not reason and scenario.get("expect_sanconf") is not True and scenario["id"] not in ("B",) and not scenario.get("expect_ambiguity") and scenario["id"] in ("A", "C", "D"):
             pass
-        if reason:
+        if reason and result != "blocked":
             result = "failed"
-        else:
+        elif not reason:
             result = "passed"
     except Exception as exc:
         reason = str(exc)
@@ -1118,15 +1615,19 @@ def run_scenario(scenario, iso, iso_hash, version, manifest):
             if item["path"].is_file():
                 item["post_boot_sha256"] = sha256_file(item["path"])
                 item["blkid"] = blkid_export(item["path"])
-        guest_state = {
-            "login": "not-inspected",
-            "lio": "not-inspected",
-            "mdadm": "not-inspected",
-            "lvm": "not-inspected",
-            "luks": "not-inspected",
-            "reason": reason,
-        }
+        if guest_state.get("login") in (None, "not-attempted", "not-inspected"):
+            guest_state = {
+                "login": "not-inspected",
+                "lio": "not-inspected",
+                "mdadm": "not-inspected",
+                "lvm": "not-inspected",
+                "luks": "not-inspected",
+                "reason": reason,
+            }
+        else:
+            guest_state["reason"] = reason
     finally:
+        stop_observing_initiator(observer, extra_secrets=live_secrets)
         serial.close()
         if (work / "serial.log").is_file():
             redact_serial_log(work / "serial.log", extra_secrets=live_secrets)
@@ -1304,7 +1805,9 @@ def main():
             continue
         evidence = run_scenario(scenario, ISO, iso_hash, version, manifest)
         summary["scenarios"].append(evidence)
-        if evidence["result"] != "passed":
+        if evidence["result"] not in ("passed", "blocked"):
+            failed = True
+        if evidence["result"] == "blocked":
             failed = True
         if scenario["id"] == "B" and evidence["result"] != "passed":
             stop_after_b = True
@@ -1313,10 +1816,18 @@ def main():
             summary["critical_defect"] = "GPT disk hash changed during boot"
             failed = True
 
-    summary["first_automatic_export"] = {
-        "result": "not-run",
-        "reason": "First automatic export with an initiator present is a separate scenario. A restore-and-reconnect boot does not validate it.",
-    }
+    n_evidence = next((item for item in summary["scenarios"] if item.get("scenario") == "N2"), None)
+    if n_evidence:
+        summary["first_automatic_export"] = {
+            "result": n_evidence.get("result"),
+            "reason": n_evidence.get("reason") or "",
+            "iso_sha256": n_evidence.get("iso_sha256"),
+        }
+    else:
+        summary["first_automatic_export"] = {
+            "result": "not-run",
+            "reason": "First automatic export with an initiator present is a separate scenario. A restore-and-reconnect boot does not validate it.",
+        }
 
     if os.environ.get("SAN_SCENARIOS", "").strip():
         previous_path = WORK_ROOT / "summary.json"
@@ -1338,6 +1849,13 @@ def main():
             summary["scenarios"] = merged
             if previous.get("iso_sha256") and previous.get("iso_sha256") != summary.get("iso_sha256"):
                 summary["previous_iso_sha256"] = previous.get("iso_sha256")
+            n2_now = next((item for item in summary["scenarios"] if item.get("scenario") == "N2"), None)
+            if n2_now and summary.get("first_automatic_export", {}).get("result") == "not-run":
+                summary["first_automatic_export"] = {
+                    "result": n2_now.get("result"),
+                    "reason": n2_now.get("reason") or "",
+                    "iso_sha256": n2_now.get("iso_sha256"),
+                }
 
     write_evidence(WORK_ROOT / "summary.json", summary)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
