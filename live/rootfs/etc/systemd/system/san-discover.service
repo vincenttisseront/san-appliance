@@ -1,0 +1,15 @@
+[Unit]
+Description=Découvre les initiateurs iSCSI avant le premier export
+After=san-net-apply.service san-auto-layout.service
+Before=san-restore.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/san-discover
+TimeoutStartSec=40
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

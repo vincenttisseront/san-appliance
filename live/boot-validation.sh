@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build 24.04 live boot-validation fixtures and run QEMU scenarios A-N.
+# Build 24.04 live boot-validation fixtures and run QEMU scenarios A-N2.
 # The 26.04 installer image is not started.
 set -euo pipefail
 if [ "$(id -u)" -ne 0 ]; then

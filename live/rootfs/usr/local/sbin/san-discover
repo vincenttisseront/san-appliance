@@ -1,0 +1,5 @@
+#!/bin/sh
+# Découvre les initiateurs après le réseau. Ne crée ni layout ni LUN.
+set +e
+/usr/local/sbin/san-tui discover-initiators
+exit 0

@@ -1,7 +1,7 @@
 [Unit]
 Description=Enregistre RAID, LVM et exports absents
-After=san-conf-bind.service
-Before=san-raid.service san-lvm.service san-restore.service
+After=san-conf-bind.service san-net-apply.service
+Before=san-discover.service san-raid.service san-lvm.service san-restore.service
 
 [Service]
 Type=oneshot

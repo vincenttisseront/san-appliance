@@ -181,7 +181,7 @@ The Batch C ISO contains `sanconf.py` and `san-fixture-mount`. The image metadat
 | WebUI one-time serial password | code | guest WebUI login `blocked` |
 | TUI curses screens | unknown | not driven |
 | Hardware boot | unknown | not-run |
-| Initiator-present first automatic export | QEMU | scenario N `blocked`: initiator not detected. Layout and export creation were not reached |
+| Initiator-present first automatic export | QEMU | historical scenario N `blocked` on ISO `9b8762a0…`; N2 `passed` on ISO `b4584036…` |
 
 ## Batch B QEMU scenarios
 
@@ -310,9 +310,11 @@ Scenario M restored `iqn.2026-11.local.san:disk0` with no client connected at bo
 
 ## Scenario N scope
 
-Scenario N starts from the layout-fix tree and the same ISO. It does not change product boot code, WebUI, fio, or the 26.04 installer track. The runner presents a real initiator on the storage socket before the appliance boot continues. It does not write `seen-initiators` and does not create a LUN by hand.
+The first scenario N run started from the layout-fix tree and ISO `9b8762a050dafcc62a887cb46a9ece5c057a2e950a513a5eceb1457f29244e5e`. It did not change product boot code. The runner presents a real initiator on the storage socket before the appliance boot continues. It does not write `seen-initiators` and does not create a LUN by hand.
 
-The success criterion is that the authorized initiator writes and rereads `OPENSAN-WITNESS-FIRST-EXPORT-2026` on the automatically created LUN. If the initiator is not detected, the scenario stops there so a detection failure stays distinct from a layout or export failure.
+The later network-bootstrap lot keeps the same 24.04 live track. It applies storage addresses after an accepted `SANCONF`, even when `exports.json` is absent, then discovers initiators through the production path. Invalid or ambiguous media still do not apply storage configuration. Diagnostic mode still creates neither layout nor export. A recorded export still restores without a connected initiator. `san-restore-boot` has no global no-initiator guard.
+
+The success criterion for N2 is that the authorized initiator writes and rereads `OPENSAN-WITNESS-FIRST-EXPORT-2026` on the automatically created LUN, and that a reboot restores the same export.
 
 ## Scenario N QEMU result
 
@@ -328,11 +330,40 @@ On the appliance, `sanconf-valid-a` was accepted. `seen-initiators` was absent. 
 
 The stop is detection. Automatic layout creation and automatic export were not reached, so the witness write/reread was not attempted. Scenario M still does not validate this first automatic export.
 
-`san-auto-layout` reads only `/var/lib/san/conf/seen-initiators`. `remember_initiator` is present in the tree and has no caller. `san-auto-boot` also reads `dmesg`, but that scan did not observe the initiator on this boot. `san-net-apply` returns without applying addresses when `exports.json` is absent, which matches the missing storage address on this first-export boot.
+On that ISO, `san-net-apply` returned without applying addresses when `exports.json` was absent. That missing storage address is the recorded precondition failure. It is not evidence that first automatic export works.
 
-Serial logs: `dist/boot-validation/first-automatic-export-initiator-present/serial.log` and `dist/boot-validation/first-export-initiator/serial.log`. These QEMU results are attached to this ISO. They are not GitHub CI and not hardware validation.
+## Network-bootstrap QEMU scenarios
 
-`PYTHONPATH=live24/tui python3 -m unittest live24.tui.tests.test_sanconf live24.tui.tests.test_boot_validation -v` passed 31 tests after the layout-fix tests were added.
+ISO SHA-256 for N0, N1, N2, and the re-run regressions: `b4584036c31446dfb8f8557716cf2dffa6cf37c8fc39c215efe5a1336245b2b3`.
+
+The image metadata records kernel `6.8.0-163-generic`, `git_commit` `c33c16222800fc29977e6dbe9e6802c158ade235`, and `git_dirty: true` because the ISO was built from the uncommitted network-bootstrap tree. QEMU was `8.2.2` on TCG. The ISO is not bit-reproducible.
+
+| Scenario | Result | Data hash | SANCONF hash |
+| --- | --- | --- | --- |
+| N0. SANCONF accepted, network before export | passed | `9acca8e8c22201155389f65abbf6bc9723edc7384ead80503839f49dcc56d767` unchanged | `3cd20a3b9db45e0cc2802d7c78a369ad90d450a62d9d32ef162a59246a8279c0` → `a979b5f6c795c94293ebf7164645079647facd683e84c7956266b6dbfc046892` |
+| N1. initiator discovery without mutation | passed | `9acca8e8c22201155389f65abbf6bc9723edc7384ead80503839f49dcc56d767` unchanged | `3cd20a3b9db45e0cc2802d7c78a369ad90d450a62d9d32ef162a59246a8279c0` → `69ee7e996d81e85982d7ac244b56226ba82ef63200177d5f2355b7cf3b9ee511` |
+| N2. first automatic export, initiator present | passed | `9acca8e8c22201155389f65abbf6bc9723edc7384ead80503839f49dcc56d767` → `e397f6c514bcd52954af644cd3c30135fa21ff47b2ca3b30cffbbc683b054f32` | `3cd20a3b9db45e0cc2802d7c78a369ad90d450a62d9d32ef162a59246a8279c0` → `c8f5098d250a4ca0334e33690f05b8341cf129b03cb2c86793c97eaed14c9b8e` |
+| B | passed | blank disk became SANCONF `a21044e7826a3722d81f61bfbbf82a4c3a9d27ab9dae24ded8e53fe0b81df54a` | same as data hash |
+| E | passed | both SANCONF disks unchanged | `3cd20a3b9db45e0cc2802d7c78a369ad90d450a62d9d32ef162a59246a8279c0` and `5c50cec60394578181f55db19fe1c2631dbf43ec8517766b86eb9bc244f4b164` |
+| F | passed | unchanged | `4cbfb91ab154abe4e49ce13da29277de9160ccfcf7a249745cf4dbac1c80197d` |
+| G | passed | unchanged | `ef087a92844fbccf4c3ed1531276c65fc4293f3874b6987347411e7f3eed3d14` |
+| H | passed | unchanged | `22e16e8c840db99de090976adf6cfc4d98d613ae7d016ae33c9a4b339a74901c` |
+| I | passed | medium accepted, then diagnostic | `35f73e1026c61e22ee4cb0319ea4a8ca31364e209069c7cd4f8c20230da4240b` → `b2b07a136f88a8c5ff3ea969476c62dd813562ab8986de60a5d70150493a30a5` |
+| K | passed | `ce053e88ff91b9c9ace5a49cd41707ac31d2e797f407d6118ba4837b764ea832` unchanged | absent |
+| L | passed | data `9acca8e8c22201155389f65abbf6bc9723edc7384ead80503839f49dcc56d767` unchanged | `3cd20a3b9db45e0cc2802d7c78a369ad90d450a62d9d32ef162a59246a8279c0` → `33d858d3ebcc63b2676a8c4caa67de0497f16bba307566fbd870840d0298d9a5` |
+| M | passed | restore-data `35a37563c4492bbf5a84ae6614be3ea44f9d129c63058f88c72df64039700401` unchanged | `9ae45418529f1566d134ef48e1f94f07a2281567716253847d7eaa4a0f78bf3a` → `88c3c87aa5eb666794282ebcc1790aedd02f3c52efe9b41b13d361b6a1cadc0f` |
+
+N0: `san-net-apply` printed `support accepté`, `réseau appliqué (network.json)`, and `réseau prêt`. `ens3` received `192.168.10.10/24` and `ens4` received `10.1.0.10/24`. `san-discover` printed `découverte lancée 10.1.0.10`. `exports.json`, `raid.json`, and `lvm.json` stayed absent. LIO was `none`. The data disk hash stayed the blank-disk hash.
+
+N1: the same network came up. `seen-initiators` and `/run/san/auto-boot.json` contained `iqn.2026-11.local.client:host`. The runner did not inject that IQN. Discovery created neither layout nor export. The data disk hash stayed unchanged. LIO was `none`.
+
+N2: the first boot recorded the initiator and left layout pending. The next boot created `sanvg` on the data disk, wrote `raid.json`, `lvm.json`, and `exports.json`, opened the crypt mapper, and exported `iqn.2026-11.local.san:disk0`. The initiator logged in, wrote `OPENSAN-WITNESS-FIRST-EXPORT-2026`, and reread the same witness. After reboot, the same target was restored and the witness was reread again. `san-lvm` still logged `volume actif refusé` because the VG was already active from layout creation; restore itself exported the target. `san-snapshot` refused the crypt-held LV. Those alerts did not prevent login or witness reread.
+
+L still printed `layout en attente : aucun initiateur vu` and left the data disk unchanged. M restored the recorded export with no client at boot, then the initiator reconnected and reread `OPENSAN-WITNESS-RESTORE-2026`.
+
+Serial logs: `dist/boot-validation/sanconf-network-before-export/serial.log`, `dist/boot-validation/initiator-discovery-without-mutation/serial.log`, `dist/boot-validation/first-automatic-export-initiator-present/serial.log`, and `dist/boot-validation/first-export-initiator/serial.log`. These QEMU results are attached to ISO `b4584036c31446dfb8f8557716cf2dffa6cf37c8fc39c215efe5a1336245b2b3`. They are not GitHub CI and not hardware validation.
+
+`PYTHONPATH=live24/tui python3 -m unittest live24.tui.tests.test_sanconf live24.tui.tests.test_boot_validation -v` passed 40 tests after the network-bootstrap, discovery, and crypt-held restore tests were added.
 
 QEMU command for scenario E:
 
@@ -354,7 +385,7 @@ The manual export path remains `safety.refusal_reason` / `plan_export` / `assert
 
 `PYTHONPATH=live24/tui python3 -m unittest live24.tui.tests.test_boot_validation -v` passed 21 tests.
 
-Batch C also ran `PYTHONPATH=live24/tui python3 -m unittest live24.tui.tests.test_sanconf live24.tui.tests.test_boot_validation -v`: 28 tests passed. The layout-fix re-run of the same command passed 31 tests.
+Batch C also ran `PYTHONPATH=live24/tui python3 -m unittest live24.tui.tests.test_sanconf live24.tui.tests.test_boot_validation -v`: 28 tests passed. The layout-fix re-run of the same command passed 31 tests. The network-bootstrap re-run passed 40 tests.
 
 `PYTHONPATH=live24/tui python3 -m unittest discover -s live24/tui/tests -v` ran 176 tests in Batch C. 10 failures or errors remain, all because `fio` is absent on this host:
 
@@ -390,7 +421,7 @@ WebUI roles, lockout, HTTPS, and session behavior stay outside this batch. Batch
 
 ## Remaining blocked or failed cases
 
-- Scenario N is `blocked` at initiator detection. The authorized initiator was present and probing, but the appliance recorded no initiator, created no layout, and created no export. Scenario M restored an already configured export and does not validate that first automatic export.
+- The historical scenario N run on ISO `9b8762a050dafcc62a887cb46a9ece5c057a2e950a513a5eceb1457f29244e5e` remains `blocked` at initiator detection because storage addresses were not applied before the first export.
 - WebUI guest validation remains `blocked`.
 - The 26.04 installer track remains `not-run`.
 - Hardware tests remain `not-run`.

@@ -120,6 +120,7 @@ chmod 0755 \
     "$ROOT/usr/local/sbin/san-lacp" \
     "$ROOT/usr/local/sbin/san-auto-boot" \
     "$ROOT/usr/local/sbin/san-auto-layout" \
+    "$ROOT/usr/local/sbin/san-discover" \
     "$ROOT/usr/local/sbin/san-release-boot" \
     "$ROOT/usr/local/sbin/san-release-health"
 chown root:root "$ROOT/etc/sudoers.d" "$ROOT/etc/sudoers.d/sanadmin"
@@ -202,6 +203,7 @@ systemctl --root="$ROOT" enable \
     san-lacp.service \
     san-fixture-mount.service \
     san-auto.service \
+    san-discover.service \
     san-auto-layout.service \
     san-release-boot.service \
     san-release-health.service

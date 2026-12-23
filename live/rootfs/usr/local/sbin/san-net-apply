@@ -1,12 +1,16 @@
 #!/usr/bin/python3
 """Pose les adresses admin et stockage si le support de conf a été accepté.
 
+exports.json n'est plus exigé : le premier export a besoin du réseau avant
+d'exister. Un support refusé n'applique rien.
+
 L'agrégat et le MTU 9000 sont décidés tout seuls. S'ils échouent, l'adresse
 de stockage est quand même posée : iSCSI peut démarrer.
 """
 
 import json
 import sys
+import time
 from pathlib import Path
 
 LIB = Path("/usr/lib/san-tui")
@@ -15,28 +19,89 @@ if LIB.is_dir():
 
 
 def main():
+    from san_tui.netboot import load_network_plan, network_bootstrap_allowed
+    from san_tui.paths import SanPaths
+    from san_tui.runtime import diagnostic
+
+    paths = SanPaths("/")
     state_path = Path("/run/san/medium-state.json")
     try:
         state = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         print("san-net-apply: support non confirmé")
+        _write_state({"accepted": False, "applied": False, "ready": False, "reason": "support non confirmé"})
         return
-    if not state.get("ok"):
-        print("san-net-apply: {}".format(state.get("reason") or "support refusé"))
+    allowed, reason = network_bootstrap_allowed(state, diagnostic=diagnostic(paths))
+    if not allowed:
+        print("san-net-apply: {}".format(reason or state.get("reason") or "support refusé"))
+        _write_state({"accepted": False, "applied": False, "ready": False, "reason": reason})
         return
-    doc_path = Path("/var/lib/san/conf/exports.json")
-    if not doc_path.is_file():
+    print("san-net-apply: support accepté")
+    plan, source = load_network_plan(paths)
+    if plan is None:
+        print("san-net-apply: {}".format(source))
+        _write_state({"accepted": True, "applied": False, "ready": False, "reason": source})
         return
-    document = json.loads(doc_path.read_text(encoding="utf-8"))
-    network = document.get("network") or {}
-    admin = (network.get("admin") or {}).get("iface")
-    storage = (network.get("storage") or {}).get("iface")
+    admin = (plan.get("admin") or {}).get("iface")
+    storage = (plan.get("storage") or {}).get("iface")
     if not admin or not storage or admin == storage:
         print("san-net-apply: interfaces admin et stockage non distinctes")
+        _write_state({
+            "accepted": True, "applied": False, "ready": False,
+            "reason": "interfaces admin et stockage non distinctes",
+        })
         return
-    if _comfort(network):
-        return
-    _plain(network)
+    applied = False
+    if _comfort(plan):
+        applied = True
+    else:
+        _plain(plan)
+        applied = True
+    print("san-net-apply: réseau appliqué ({})".format(source))
+    ready = _wait_ready(plan)
+    if ready:
+        print("san-net-apply: réseau prêt")
+    else:
+        print("san-net-apply: réseau non prêt")
+    _write_state({
+        "accepted": True,
+        "applied": applied,
+        "ready": ready,
+        "source": source,
+        "admin": plan.get("admin"),
+        "storage": plan.get("storage"),
+        "reason": "" if ready else "réseau non prêt",
+    })
+
+
+def _write_state(payload):
+    path = Path("/run/san/network-state.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _wait_ready(plan, timeout=20):
+    storage = plan.get("storage") or {}
+    iface = storage.get("iface") or ""
+    host = (storage.get("address") or "").split("/", 1)[0]
+    if not iface or not host:
+        return False
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _iface_ready(iface, host):
+            return True
+        time.sleep(0.5)
+    return _iface_ready(iface, host)
+
+
+def _iface_ready(iface, host):
+    import subprocess
+    link = subprocess.run(["ip", "-br", "link", "show", "dev", iface], text=True, capture_output=True, check=False)
+    addr = subprocess.run(["ip", "-br", "addr", "show", "dev", iface], text=True, capture_output=True, check=False)
+    link_text = link.stdout or ""
+    addr_text = addr.stdout or ""
+    up = " UP " in " {} ".format(link_text) or link_text.split()[1:2] == ["UP"]
+    return bool(up and host in addr_text)
 
 
 def _comfort(network):
@@ -66,7 +131,6 @@ def _comfort(network):
 
 def _plain(network):
     import subprocess
-    import time
     for role in ("admin", "storage"):
         item = network.get(role) or {}
         iface = item.get("iface") or ""
