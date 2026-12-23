@@ -181,7 +181,7 @@ The Batch C ISO contains `sanconf.py` and `san-fixture-mount`. The image metadat
 | WebUI one-time serial password | code | guest WebUI login `blocked` |
 | TUI curses screens | unknown | not driven |
 | Hardware boot | unknown | not-run |
-| Initiator-present export | unknown | kept as a separate later scenario; `not-run`. Scenario M does not validate it |
+| Initiator-present first automatic export | QEMU | scenario N `blocked`: initiator not detected. Layout and export creation were not reached |
 
 ## Batch B QEMU scenarios
 
@@ -308,6 +308,30 @@ Scenario L guest state: `vdb` stayed a blank disk, `pvs` printed nothing, `/proc
 
 Scenario M restored `iqn.2026-11.local.san:disk0` with no client connected at boot. `san-lvm` activated the recorded `sanvg`. A second live guest then logged in as the authorized initiator and read `OPENSAN-WITNESS-RESTORE-2026`. `san-chap-rotate` had already replaced the boot-time CHAP secret because no session was present; the runner used the current guest secret and did not store it in evidence. This restore-and-reconnect boot does not validate first automatic export with an initiator present.
 
+## Scenario N scope
+
+Scenario N starts from the layout-fix tree and the same ISO. It does not change product boot code, WebUI, fio, or the 26.04 installer track. The runner presents a real initiator on the storage socket before the appliance boot continues. It does not write `seen-initiators` and does not create a LUN by hand.
+
+The success criterion is that the authorized initiator writes and rereads `OPENSAN-WITNESS-FIRST-EXPORT-2026` on the automatically created LUN. If the initiator is not detected, the scenario stops there so a detection failure stays distinct from a layout or export failure.
+
+## Scenario N QEMU result
+
+ISO SHA-256: `9b8762a050dafcc62a887cb46a9ece5c057a2e950a513a5eceb1457f29244e5e`.
+
+| Scenario | Result | Data hash | SANCONF hash |
+| --- | --- | --- | --- |
+| N. first automatic export, initiator present | blocked | `9acca8e8c22201155389f65abbf6bc9723edc7384ead80503839f49dcc56d767` unchanged | `3cd20a3b9db45e0cc2802d7c78a369ad90d450a62d9d32ef162a59246a8279c0` → `27e7387d2c42c9e85a49d26e2781fd778ab4b00594b3b678eea4cdbfbddc1370` |
+
+The appliance QEMU was paused until the initiator guest was live, logged in, addressed as `10.1.0.20/24` on the storage NIC, and probing `10.1.0.10:3260`. The initiator IQN was `iqn.2026-11.local.client:host`. Discovery recorded `iscsiadm: cannot make connection to 10.1.0.10: No route to host`. A later ping from the initiator also failed.
+
+On the appliance, `sanconf-valid-a` was accepted. `seen-initiators` was absent. `dmesg` contained no IQN. `/run/san/auto-boot.json` recorded `"initiators": []`. Alerts included `export en attente : aucun initiateur vu` and `layout en attente : aucun initiateur vu`. `raid.json`, `lvm.json`, and `exports.json` stayed absent. Guest `pvs` printed nothing, LIO was `none`, and `target_core_mod` was absent. Both `ens3` and `ens4` were `DOWN`, and `10.1.0.10` was not present.
+
+The stop is detection. Automatic layout creation and automatic export were not reached, so the witness write/reread was not attempted. Scenario M still does not validate this first automatic export.
+
+`san-auto-layout` reads only `/var/lib/san/conf/seen-initiators`. `remember_initiator` is present in the tree and has no caller. `san-auto-boot` also reads `dmesg`, but that scan did not observe the initiator on this boot. `san-net-apply` returns without applying addresses when `exports.json` is absent, which matches the missing storage address on this first-export boot.
+
+Serial logs: `dist/boot-validation/first-automatic-export-initiator-present/serial.log` and `dist/boot-validation/first-export-initiator/serial.log`. These QEMU results are attached to this ISO. They are not GitHub CI and not hardware validation.
+
 `PYTHONPATH=live24/tui python3 -m unittest live24.tui.tests.test_sanconf live24.tui.tests.test_boot_validation -v` passed 31 tests after the layout-fix tests were added.
 
 QEMU command for scenario E:
@@ -358,7 +382,6 @@ WebUI roles, lockout, HTTPS, and session behavior stay outside this batch. Batch
 
 ## Tests not run
 
-- Initiator-present export guest boot
 - Optional-unit failure guest boot
 - WebUI guest login, lockout, and unlock
 - TUI curses screens
@@ -367,7 +390,7 @@ WebUI roles, lockout, HTTPS, and session behavior stay outside this batch. Batch
 
 ## Remaining blocked or failed cases
 
-- First automatic export with an initiator present remains `not-run`. Scenario M restored an already configured export and does not validate that first automatic export.
+- Scenario N is `blocked` at initiator detection. The authorized initiator was present and probing, but the appliance recorded no initiator, created no layout, and created no export. Scenario M restored an already configured export and does not validate that first automatic export.
 - WebUI guest validation remains `blocked`.
 - The 26.04 installer track remains `not-run`.
 - Hardware tests remain `not-run`.
